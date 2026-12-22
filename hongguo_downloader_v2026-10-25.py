@@ -73,6 +73,7 @@ id 说明:
 """
 
 import argparse
+import gzip
 import base64
 import hashlib
 import json
@@ -85,6 +86,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
@@ -96,7 +99,13 @@ except ImportError:
 # 常量 (与 jar 对齐)
 # ----------------------------------------------------------------------------
 SITE = "https://hongguoduanju.com"
-VIDEO_URL = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/"
+# 取流端点 (2026-12-22 按 HGTV 1.4.2.9 对齐: a/b/c 三机房轮换)
+VIDEO_URL = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1"
+VIDEO_URL_ALT = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1"
+VIDEO_URL_C = "https://api5-normal-sinfonlinec.fqnovel.com/novel/player/multi_video_model/player/v1"
+VIDEO_HOSTS = (VIDEO_URL, VIDEO_URL_ALT, VIDEO_URL_C)
+DETAIL_API_URL = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_detail/preload/v1"
+DETAIL_API_URL_ALT = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_detail/preload/v1"
 WEB_UA = ("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 APP_UA = ("com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; "
@@ -105,7 +114,7 @@ APP_UA = ("com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; "
 MEDIA_UA = "com.phoenix.read/71332"
 QUALITY_ORDER = ["2160", "1440", "1080", "720", "576", "540", "480", "360"]
 
-__VERSION__ = "2026-10-25.10"  # 每次改动加一档, 启动时打印, 供截图核对版本
+__VERSION__ = "2026-12-22.4"  # 每次改动加一档, 启动时打印, 供截图核对版本
 
 # 固定设备标识 (2026-10-28 用户提供, 替换原来每次随机生成的):
 # 之前每次启动都随机生成 device_id/install_id, 现在默认用下面这组固定值
@@ -643,6 +652,36 @@ def decrypt_cenc(data_bytes, key):
 # 站点/接口层
 # ----------------------------------------------------------------------------
 def fetch_detail(series_id):
+    """剧详情: 官网 SSR 取标题/简介, 全集 vid_list 走详情 API。
+
+    2026-12-22 实测: SSR 的 vid_list 只剩前 3 集的 v1_ token (非数字 vid),
+    episode_cnt 仍是全集数; multi_video_detail/preload/v1 (v5 签名) 返回
+    全集数字 vid。SSR 列表完整且全是数字时直接用 SSR, 否则用 API 补齐。
+    """
+    ssr = _fetch_detail_ssr(series_id)
+    vids = [str(v) for v in (ssr or {}).get("vid_list") or []]
+    ep_cnt = (ssr or {}).get("episode_cnt")
+    if ssr and vids and all(v.isdigit() for v in vids) and (
+            not ep_cnt or len(vids) >= ep_cnt):
+        return ssr
+    try:
+        api = fetch_detail_api(series_id)
+    except Exception as e:
+        log(f"详情 API 取全集列表失败: {e}")
+        api = None
+    if api and api.get("vid_list"):
+        merged = dict(ssr or {})
+        for k, v in api.items():
+            if v:
+                merged[k] = v
+        merged["vid_list"] = api["vid_list"]
+        log(f"全集列表来自详情 API: {len(api['vid_list'])} 集"
+            f" (SSR 只有 {len(vids)} 条)")
+        return merged
+    return ssr
+
+
+def _fetch_detail_ssr(series_id):
     """HongGuo.detailContent: 详情页 _ROUTER_DATA -> seriesDetail (含 vid_list)。"""
     url = f"{SITE}/detail?series_id={series_id}"
     headers = {"User-Agent": WEB_UA, "Accept-Language": "zh-CN,zh;q=0.9",
@@ -668,80 +707,963 @@ def fetch_detail(series_id):
     return detail or None
 
 
-def video_model(vid, device_id, install_id):
-    """StreamServer.videoModel: 无签名 POST (实测不验签), 返回 video_model dict。"""
-    params = {
-        "iid": install_id, "device_id": device_id, "ac": "wifi",
-        "channel": "update_64", "aid": "8662", "app_name": "novelread",
-        "version_code": "71332", "version_name": "7.1.3.32",
+
+# ------------------------------------------------------------------
+# 红果取流 v5 签名（2026-11-17）：jackotom/hongguo-drama 7.5 playback-v5.js
+# （GPL-3.0，源头 N3urda/hongguoTV）的 Python 移植。
+# 新路径 + gzip body + Medusa/Helios/Khronos（SDK v04.10.03）。
+# 独立验证：f13 向量 32/32、carrier 向量 4/4、沙箱实测取流成功。
+
+import base64
+import gzip
+import hashlib
+import json
+import os
+import struct
+import time
+import urllib.parse
+import uuid
+
+# ---------------------------------------------------------------- SM3
+# 与 upload-2.py 里的 class SM3 完全一致（纯 Python 回退实现）。
+
+
+class _V5SM3:
+    def __init__(self, data=b""):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._data = bytearray(data)
+
+    def update(self, data):
+        self._data.extend(data)
+
+    def digest(self):
+        data = bytes(self._data)
+        bit_len = len(data) * 8
+        data += b"\x80"
+        data += b"\x00" * ((56 - len(data) % 64) % 64)
+        data += bit_len.to_bytes(8, "big")
+        iv = [0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
+              0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E]
+
+        def rol32(v, n):
+            return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
+
+        for off in range(0, len(data), 64):
+            block = data[off:off + 64]
+            w = [int.from_bytes(block[i:i + 4], "big") for i in range(0, 64, 4)]
+            for j in range(16, 68):
+                x = w[j - 16] ^ w[j - 9] ^ rol32(w[j - 3], 15)
+                w.append((x ^ rol32(x, 15) ^ rol32(x, 23) ^ rol32(w[j - 13], 7) ^ w[j - 6]) & 0xFFFFFFFF)
+            w1 = [w[j] ^ w[j + 4] for j in range(64)]
+            a, b, c, d, e, f, g, h = iv
+            for j in range(64):
+                tj = 0x79CC4519 if j < 16 else 0x7A879D8A
+                ss1 = rol32((rol32(a, 12) + e + rol32(tj, j % 32)) & 0xFFFFFFFF, 7)
+                ss2 = ss1 ^ rol32(a, 12)
+                ff = a ^ b ^ c if j < 16 else (a & b) | (a & c) | (b & c)
+                gg = e ^ f ^ g if j < 16 else (e & f) | ((~e) & g)
+                tt1 = (ff + d + ss2 + w1[j]) & 0xFFFFFFFF
+                tt2 = (gg + h + ss1 + w[j]) & 0xFFFFFFFF
+                d, c, b, a = c, rol32(b, 9), a, tt1
+                h, g, f, e = g, rol32(f, 19), e, (tt2 ^ rol32(tt2, 9) ^ rol32(tt2, 17)) & 0xFFFFFFFF
+            iv = [(x ^ y) & 0xFFFFFFFF for x, y in zip(iv, (a, b, c, d, e, f, g, h))]
+        return b"".join(x.to_bytes(4, "big") for x in iv)
+
+
+def _v5_sm3(data):
+    return _V5SM3(data).digest()
+
+
+# ---------------------------------------------------------------- 常量
+_V5_MAGIC = bytes.fromhex("2d4b4fca49750d433fb5ae2c226dcc56")
+_V5_SIGN_KEY = bytes.fromhex("b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d")
+_V5_SBOX = bytes.fromhex(
+    "53290fe9e51f316f90f74a7e034d367784ab49237cd0135cdc632c322fd3be0e"
+    "2624a417ecd9151a7ff64f60730a87f9445ec6ada2f865d22b696c4188f24c0d"
+    "f37b75510b939f6bc2fe6883e68bc8c722181ba0bdb08c9871b50c9a16b46eea"
+    "8eed20ba4b8a14e0fcf1468dbbef05a93e5a9d7dcf06898635c1fd99f5de287a"
+    "80c594daaab19b6279fbd75070cb52eb2555c456e39e7839853874e2f0013ac0"
+    "b64742d8ca10e4b79c955de8b843ce4ed464a6a72ed508091c92e7b3eedd1e1d"
+    "d12afac321618fa3d65f9167c982f43d66a53c6a1997585b346dbf9672ff37cd"
+    "bc073b2dae11453304df00815476b2a13fccdb30b957a8acafe1274002485912"
+    "38922563e36406d37a24100b7902a028044e218453c2a399199c9d13dc40c55b"
+    "a67e502273850ebdc1a2e2188b8f2d9e3cb909b8c46a2a9f4a6dd93007eafa65"
+    "b7b3a881aa908cc74f0ad76bbbb58617c37012ca05a469fd44e62eecf1e4272c"
+    "e860c0ae5eadf99b20d8f0234174006f3f110d7657d01645d4eff8f71471cbfe"
+    "1cb2f52648727bf3c9de55153e031b4d61757db63dbf7782eeafe9018a889136"
+    "2fb14759ac32bab03b349aeb5a377c5156be4c8dfbe13a684bda39cf836697c8"
+    "94545fe0f2491acea9fc6252f4ff1e0fe72bd2df6e67a7f635e5bcc6d1a5dd95"
+    "1d89960887a18eb40c785cdb1f80ed42299333ab98cdd67f316cd54346585dcc"
+    "d759fb722789b08807cc0fda293f7e5e1819bb0353517020b31d3d00374952be"
+    "a2c421e862040a9ec892a05b266b7a0d0cc316f483b81af39715657ffe32ad8d"
+    "e0c13077646035236ee5363e5f900e9a7cf850a81cd9960b6df73317226f99ea"
+    "a6fff15cec34acb98246639b918ab2851466a7cdfc4ad1b52c2ae95a58d3734e"
+    "47ddd5b7560193f644ef9c408b7dee39b4d6aabf4de761e3252d4c7ba3843187"
+    "745d55e6a5db05d42b45caed43c0c5d0b64bfa9d94a4a9d8f2f0e1a108dcfd28"
+    "8fd2bc1fc7bd675412138169cb09249875ba3b68cfb11180afae104fc9789571"
+    "c6dfce02413886796ae21e3c488cc21b9f423a066c2eabf98e2fdeeb5776e4f5"
+    "d09a515ba58cbbab3e37b09fd4f6d9244df80512e84cd7956be301cf64f1429d"
+    "58577cc241f3a2c655144f81aaf95a4e108da894b38970561ae9002619fbbac9"
+    "1fa922ed202bfc62cb08e0de2a7f3631435f8b47c8a3c563b4db4071ce74c46d"
+    "a6fa696a9e282d1e825d663b93bfd56c48dce1884bb10fccea063929f746443f"
+    "d830a4232e53da21a1f2d1bdfebc3a02c10a1b8ad31d04fd616590d272ac737e"
+    "98eb33af60528716bee78ec0ee8699031177277d9cff32542c67caf5f4459168"
+    "1335ae0e178f3409a7803db83892dde5b9b7f0c750e24aef077badd678a09b85"
+    "0b84ec1597e4963cb5e675df1c0d6fb618496ecd76c35c798325590c2fb27a5e")
+_V5_HASH_TABLE = [
+    0xebb64faf, 0x7aadcc2, 0xcf3187bf, 0xe01138ff, 0x6d0bfcff, 0x5a30a3be,
+    0xb41ad638, 0x34180eb8, 0xf233eb6f, 0xb1a584cc, 0xccc30dc7, 0x47d1db51,
+    0xd55653de, 0x70a84fa1, 0x57473c12, 0xf76f0288, 0x2c077f0a, 0xda0dcad0,
+    0xfbb86f6c, 0xfdc4cf00, 0x688a020d, 0xe676c6a6, 0x8cd6338b, 0x1a3c8d0e,
+    0xcce8b06b, 0x6ad0ed0b, 0xa0522717, 0xdc71ac83, 0x2285db71, 0xd5b4dda6,
+    0x736f8650, 0x6560306c, 0x617ce2a6, 0xe423417e, 0xa40e143, 0x544e4032,
+    0x88dffb2a, 0x716c1ae0, 0x4c467a88, 0x5b23bb3, 0xe1d0b866, 0xbaa3dcb8,
+    0xae3374d3, 0xc3381a50, 0x1702f75b, 0xfe6da368, 0xf0b4cf48, 0x4e0ffbb8,
+    0x72aad10d, 0x26c53a3d, 0xf2bce0f6, 0xb4557581, 0x4a257fdd, 0x8c3182a2,
+    0xab0b3b86, 0x3d5dfb14, 0x4f103634, 0xd37b52d7, 0x444eff16, 0xeb0a33d1,
+    0x6ca86f6e, 0x284ba7, 0x8387cfa, 0x5fb37586,
+]
+assert len(_V5_SBOX) == 1024 and len(_V5_HASH_TABLE) == 64
+
+_PROCESS_NONCE = base64.urlsafe_b64encode(os.urandom(18)).decode()
+_PROCESS_STARTED = int(time.time() * 1000)
+_V5_CDID = None  # 进程内复用一个 cdid（模拟已注册设备身份）
+
+# ---------------------------------------------------------------- 基础运算
+_MASK32 = 0xFFFFFFFF
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+
+
+def _v5_rol32(v, c):
+    n = c & 31
+    return ((v << n) | (v >> ((32 - c) & 31))) & _MASK32
+
+
+def _v5_ror32(v, c):
+    return _v5_rol32(v, -c)
+
+
+def _v5_ror64(v, c):
+    return ((v >> c) | (v << (64 - c))) & _MASK64
+
+
+def _v5_le32(v):
+    return struct.pack("<I", v & _MASK32)
+
+
+def _v5_random32():
+    return int.from_bytes(os.urandom(4), "little")
+
+
+def _v5_xor(a, b):
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def _v5_varint(n):
+    out = bytearray()
+    n = int(n)
+    while n > 127:
+        out.append((n & 127) | 128)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _v5_proto(fields):
+    """fields: [(tag, value, type)]，type 为 'sint' 或缺省（bytes/str）。"""
+    out = bytearray()
+    for field in fields:
+        tag, value = field[0], field[1]
+        typ = field[2] if len(field) > 2 else "bytes"
+        if typ == "sint":
+            n = int(value)
+            u = -n * 2 - 1 if n < 0 else n * 2
+            out += _v5_varint(tag * 8)
+            out += _v5_varint(u)
+        else:
+            b = value if isinstance(value, (bytes, bytearray)) else str(value).encode("utf-8")
+            if len(b):
+                out += _v5_varint(tag * 8 + 2)
+                out += _v5_varint(len(b))
+                out += b
+    return bytes(out)
+
+
+def _v5_get_iv(initial, data):
+    v = initial & _MASK32
+    for i, b in enumerate(data):
+        if i % 2 == 0:
+            v = ((v >> 4) ^ v ^ ((v << 6) & _MASK32) ^ b) & _MASK32
+        else:
+            v = (~((v >> 7) ^ v ^ (b | ((v << 12) & _MASK32)))) & _MASK32
+    return v
+
+
+def _v5_branch(query_hash, body_hash, ts):
+    return _v5_get_iv(_v5_get_iv(_v5_get_iv(0x20230928, query_hash), body_hash), _v5_le32(ts)) & 15
+
+
+def _v5_sum_md5(data):
+    check = 0x20220420
+    for i in range(12):
+        temp = ((check >> (3 if i % 2 == 0 else 5)) ^ check) & _MASK32
+        if i % 2 == 0:
+            check = ((data[i] ^ ((check << 7) & _MASK32)) ^ temp) & _MASK32
+        else:
+            check = ((~((data[i] | ((check << 11) & _MASK32))) & _MASK32) ^ temp) & _MASK32
+    return ((check | 4) ^ 0x1000000) & _MASK32
+
+
+# ---------------------------------------------------------------- hashF13（v5，branch 12）
+def _v5_hash_f13(query_hash, body_hash, ts):
+    if _v5_branch(query_hash, body_hash, ts) != 12:
+        raise ValueError("Unsupported v5 hash branch")
+    seed = 0x9D4A97C2
+    count = (seed + ts) & _MASK32
+    table = [_v5_ror32(v, count + 1) for v in _V5_HASH_TABLE]
+    shift = (count + 2) & 7
+    pad = bytes((((v | (v << 8)) >> shift) & 255) for v in (0xFA, 0x45, 0x61, 0xD7))
+    data = query_hash + body_hash + _v5_le32(ts) + pad + bytes.fromhex("00000000000001a0")
+    schedule = [int.from_bytes(data[i:i + 4], "big") for i in range(0, len(data), 4)]
+    for i in range(112):
+        x = schedule[i + 1]
+        y = schedule[i + 14]
+        schedule.append((schedule[i] + schedule[i + 9]
+                         + (_v5_rol32(x, 14) ^ _v5_rol32(x, 25) ^ (x >> 3))
+                         + (_v5_rol32(y, 13) ^ _v5_rol32(y, 15) ^ (y >> 10))) & _MASK32)
+    initial = [_v5_ror32(v, count) for v in
+               (0x7ABA4FC8, 0x67166507, 0x6403FA00, 0x340F512F,
+                984304912, 3005047866, 2874125293, 2152413264)]
+    state = list(initial)
+    for i in range(96):
+        base = seed + i
+        n1 = ((state[4] ^ state[0]) & state[1]) ^ state[4]
+        n2 = _v5_rol32(state[1], 26) ^ _v5_rol32(state[1], 21) ^ _v5_rol32(state[1], 7)
+        n4 = (schedule[base & 127] + n1 + n2 + table[base & 63] + state[6]) & _MASK32
+        n5 = _v5_rol32(state[3], 30) ^ _v5_rol32(state[3], 19) ^ _v5_rol32(state[3], 10)
+        n6 = (state[3] & state[5]) | ((state[3] | state[5]) & state[2])
+        old = state[7]
+        state = [state[7]] + state[0:7]
+        state[7] = (n5 + n6 + n4) & _MASK32
+        state[0] = (old + n4) & _MASK32
+    output = b"".join(((state[i] + initial[i]) & _MASK32).to_bytes(4, "big") for i in range(8))
+    folded = _v5_xor(output[0:16], output[16:32])
+    return folded + _v5_le32(_v5_sum_md5(folded) | 0x20)
+
+
+# ---------------------------------------------------------------- CarrierV5（协议专用的两轮载体，非标准 AES）
+class _CarrierV5:
+    def __init__(self, key, ts):
+        word = ts & 3
+        self.box = _V5_SBOX[word * 256:(word + 1) * 256]
+        self.con = [[2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0]][word]
+        self.order = [
+            [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
+            [0, 9, 14, 11, 4, 13, 2, 3, 8, 1, 6, 15, 12, 5, 10, 7],
+            [0, 9, 14, 3, 4, 13, 2, 15, 8, 1, 6, 11, 12, 5, 10, 7],
+            [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
+        ][word]
+        initial = [0xBBB5DE72, 0xD4638D5B, 0x92A5F73B, 0x89F8A1C9][word]
+        init_s = initial - 0x100000000 if initial >= 0x80000000 else initial
+        expanded = bytearray(_v5_xor(_v5_le32(initial) * 4, key) + bytes(32))
+        rounds = 8
+        for i in range(4, 12):
+            at = 4 * (i - 1)
+            a, b, c, d = expanded[at], expanded[at + 1], expanded[at + 2], expanded[at + 3]
+            if (i & 3) == 0:
+                temp = ((init_s >> (rounds & 24)) ^ self.box[b]) & 255
+                b, c, d, a = self.box[c], self.box[d], self.box[a], temp
+            rounds += 2
+            expanded[at + 4] = a ^ expanded[at - 12]
+            expanded[at + 5] = b ^ expanded[at - 11]
+            expanded[at + 6] = c ^ expanded[at - 10]
+            expanded[at + 7] = d ^ expanded[at - 9]
+        self.keys = [bytes(expanded[i * 4:i * 4 + 4]) for i in range(12)]
+
+    def block(self, value):
+        rows = [list(value[i * 4:i * 4 + 4]) for i in range(4)]
+
+        def add(offset):
+            for i in range(4):
+                for j in range(4):
+                    rows[i][j] ^= self.keys[offset + i][self.con[j]]
+
+        add(0)
+        for rnd in (1, 2):
+            before = [[self.box[v] for v in row] for row in rows]
+            flat = []
+            for k in self.con:
+                flat.extend(before[k])
+            rows = [[flat[self.order[i * 4 + k]] for k in range(4)] for i in range(4)]
+            if rnd == 1:
+                rows = [[row[at] for at in self.con] for row in rows]
+
+                def xt(x):
+                    return ((x << 1) ^ (0x1B if x & 128 else 0)) & 255
+
+                for i in range(4):
+                    t = rows[0][i] ^ rows[1][i] ^ rows[2][i] ^ rows[3][i]
+                    u = rows[0][i]
+                    rows[0][i] ^= t ^ xt(rows[0][i] ^ rows[1][i])
+                    rows[1][i] ^= t ^ xt(rows[1][i] ^ rows[2][i])
+                    rows[2][i] ^= t ^ xt(rows[2][i] ^ rows[3][i])
+                    rows[3][i] ^= t ^ xt(rows[3][i] ^ u)
+            add(rnd * 4)
+        for i in range(4):
+            for j in range(4):
+                rows[i][j] ^= self.keys[4 + i][j]
+        return bytes(v for row in rows for v in row)
+
+    def encrypt(self, source, iv):
+        if len(source) < 248:
+            raise ValueError("V5 carrier requires at least 248 bytes")
+        wire = [6, 5, 3, 4, 2, 7, 1, 0]
+        compact = [1, 7, 3, 6, 2, 0, 4, 5]
+        plaintext = bytearray(32)
+        for i in range(31):
+            for j in range(8):
+                plaintext[i] |= ((source[i * 8 + j] >> wire[j]) & 1) << compact[j]
+        plaintext[31] = 1
+        first = self.block(_v5_xor(bytes(plaintext[0:16]), iv))
+        key = first + self.block(_v5_xor(bytes(plaintext[16:32]), first))
+        out = bytearray(source)
+        for i in range(31):
+            for j in range(8):
+                at = i * 8 + j
+                out[at] = (out[at] & (~(1 << wire[j]) & 0xFF)) | (((key[i] >> compact[j]) & 1) << wire[j])
+        return bytes(key[31:32]) + bytes(out)
+
+
+# ---------------------------------------------------------------- xmxor
+def _v5_xmxor(data, key):
+    encoded = bytearray(len(data))
+    for i in range(len(data)):
+        at = (i * 4) & 28
+        d0, d1 = key[at], key[at + 1]
+        value = (~((((data[i] << 4) | (data[i] >> 4)) & 255) + d0)) ^ d1
+        value = (((value & 255) << 3) | ((value & 255) >> 5)) & 255
+        encoded[len(data) - i - 1] = (~(((value + d1) & 255) ^ d0)) & 255
+    last = encoded[-1] ^ encoded[-2]
+    first = encoded[0]
+    encoded[0] = (~last + first) & 255
+    encoded[1] = ((encoded[0] ^ encoded[-1] ^ 254) + encoded[1]) & 255
+    encoded[2] = (encoded[2] + ((last - first) ^ (((encoded[1] << 3) | (encoded[1] >> 5)) & 255) ^ 2)) & 255
+    for i in range(len(encoded) - 4):
+        temp = (((encoded[i + 2] << 3) | (encoded[i + 2] >> 5)) & 255) ^ encoded[i + 1] ^ (i + 3)
+        encoded[i + 3] = (~temp + encoded[i + 3]) & 255
+    encoded[-1] ^= encoded[-2]
+    total = sum(encoded[1:])
+    encoded[0] = ((encoded[0] ^ encoded[1]) + total) & 255
+    return bytes(encoded)
+
+
+# ---------------------------------------------------------------- Medusa / Helios
+def _v5_medusa_message(query_hash, f13, ts, who):
+    device = _v5_proto([
+        (1, 1, "sint"), (2, 2, "sint"), (3, "8662"), (4, who["device_id"]),
+        (5, _PROCESS_NONCE), (6, "!noperm!"), (12, "Asia/Shanghai,8"), (13, "zh_CN"),
+        (22, who["os_version"]), (25, _PROCESS_STARTED, "sint"), (30, who["device_type"]),
+        (31, who.get("device_brand") or "HUAWEI"), (32, who["device_type"]),
+        (34, who.get("device_brand") or "HUAWEI"),
+    ])
+    env = _v5_proto([
+        (6, "v04.10.03.04-bugfix"), (8, who["channel"]), (12, device), (14, who["version_name"]),
+    ])
+    return _v5_proto([
+        (1, _V5_MAGIC), (2, 5, "sint"), (3, _v5_random32(), "sint"), (4, "8662"),
+        (5, who["device_id"]), (6, "646637794"), (7, who["version_name"]),
+        (8, "v04.10.03-ml-android"), (9, 0x040A0300, "sint"), (10, bytes(8)),
+        (12, ts, "sint"), (13, f13), (14, query_hash[0:6]),
+        (15, _v5_proto([(1, 1, "sint"), (2, 694367, "sint"),
+                        (3, 694367, "sint"), (5, 694367, "sint")])),
+        # 字段 21 是取流放行的关键 (2026-12-22 实测隔离): 旧值 377 时
+        # model 接口一律 200+0 字节 (详情接口却正常), 改 HGTV 1.4.2.9 的
+        # 369 后立即出五档。字段 15/品牌单改都无效, 只是顺手对齐 HGTV。
+        (17, ts, "sint"), (20, "none"), (21, 369, "sint"), (23, env),
+        (24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}'),
+    ])
+
+
+def _v5_medusa(query_hash, f13, ts, who):
+    message = _v5_medusa_message(query_hash, f13, ts, who)
+    nonce = _v5_random32()
+    high = (nonce >> 16) & 255
+    h = _v5_sm3(_V5_SIGN_KEY + _v5_le32(nonce) + _V5_SIGN_KEY)
+    seed = _v5_le32(~(((high << 11) | (nonce >> 24)) ^ (high >> 5) ^ high))
+    transformed = bytearray((bytes(8) + _v5_xmxor(message, h))[::-1])
+    for i in range(len(transformed)):
+        transformed[i] ^= seed[(~i) & 3]
+    check = 0x18000001 | ((query_hash[0] & 63) << 14) | ((f13[0] & 63) << 8)
+    packed = b"\xca" + _v5_le32(_v5_random32()) + _v5_le32(check) + bytes(transformed) + bytes(
+        [nonce >> 16 & 0xFF, nonce >> 24 & 0xFF])
+    encrypted = _CarrierV5(hashlib.md5(_V5_SIGN_KEY[0:16]).digest(), ts).encrypt(
+        packed, hashlib.md5(_V5_SIGN_KEY[16:32]).digest())
+    prefix = bytearray(_v5_le32(5) + _V5_MAGIC)
+    time_b = _v5_le32(ts)
+    for i in range(len(prefix)):
+        prefix[i] ^= time_b[i & 3]
+    return base64.b64encode(bytes(prefix) + bytes(
+        [nonce & 0xFF, (nonce >> 8) & 0xFF, 0, 1]) + encrypted).decode()
+
+
+def _v5_helios(ts):
+    nonce = _v5_le32(_v5_random32())
+    ascii_b = hashlib.md5(nonce + b"8662").hexdigest().encode("ascii")
+    words = list(struct.unpack("<4Q", ascii_b))
+    table = [words[0]]
+    b0 = words.pop(0)
+    b8 = words.pop(0)
+    for i in range(34):
+        value = (((_v5_ror64(b8, 8) + b0) & _MASK64) ^ i)
+        words.append(value)
+        value = (value ^ _v5_ror64(b0, 61)) & _MASK64
+        table.append(value)
+        b0 = value
+        b8 = words.pop(0)
+    text = ("%d-646637794-8662" % ts).encode()
+    padding = 16 - len(text) % 16
+    data = text + bytes([padding]) * padding
+    output = bytearray()
+    for at in range(0, len(data), 16):
+        a, b = struct.unpack_from("<2Q", data, at)
+        for i in range(34):
+            b = (table[i] ^ ((a + _v5_ror64(b, 8)) & _MASK64)) & _MASK64
+            a = (b ^ _v5_ror64(a, 61)) & _MASK64
+        output += struct.pack("<2Q", a, b)
+    return base64.b64encode(nonce + bytes(output)).decode()
+
+
+# ---------------------------------------------------------------- 入口
+def _v5_encode(value):
+    out = urllib.parse.quote(str(value), safe="~*")
+    return (out.replace("!", "%21").replace("'", "%27")
+               .replace("(", "%28").replace(")", "%29"))
+
+
+def _v5_sign_playback(base, values, body, now_ms):
+    if not isinstance(base, str) or len(base) > 8192 or any(c in base for c in " \t\n?#"):
+        raise TypeError("V5 base must be an HTTPS URL without query or fragment")
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme != "https" or parsed.username or parsed.password or (
+            parsed.port and parsed.port != 443):
+        raise TypeError("V5 base must use HTTPS without credentials or a custom port")
+    if not isinstance(now_ms, int) or now_ms < 0 or now_ms // 1000 > 0x7FFFFFFF:
+        raise ValueError("V5 now must be nonnegative integer milliseconds within signed timestamp range")
+    who = dict(values)
+    for key in ("device_id", "iid"):
+        v = who.get(key) or ""
+        if not (v.isdigit() and v[0] != "0" and len(v) <= 30):
+            raise TypeError("V5 %s must be a positive decimal string" % key)
+    for key in ("cdid", "version_name", "channel", "os_version", "device_type"):
+        v = who.get(key) or ""
+        if not v.strip() or len(v) > 128:
+            raise TypeError("V5 %s is required and must be bounded" % key)
+    if who.get("aid") is not None and who.get("aid") != "8662":
+        raise TypeError("V5 aid must be 8662")
+    if not isinstance(body, (bytes, bytearray)) or len(body) < 18 or len(body) > 2 * 1024 * 1024 \
+            or body[0:3] != b"\x1f\x8b\x08":
+        raise TypeError("V5 body must be a bounded gzip Buffer")
+    try:
+        gzip.decompress(bytes(body))
+    except Exception as exc:
+        raise TypeError("V5 body must contain valid bounded gzip data") from exc
+    ts = now_ms // 1000
+    body_hash = hashlib.md5(bytes(body)).digest()
+    if "ts" in who:
+        who["ts"] = str(ts)
+    for offset in range(1024):
+        ticket = str(now_ms + offset)
+        q = dict(who)
+        q["_rticket"] = ticket
+        query = "&".join(_v5_encode(k) + "=" + _v5_encode(v) for k, v in q.items())
+        query_hash = _v5_sm3(query.encode("utf-8"))
+        if _v5_branch(query_hash, body_hash, ts) != 12:
+            continue
+        f13 = _v5_hash_f13(query_hash, body_hash, ts)
+        return (base + "?" + query, {
+            "x-khronos": str(ts),
+            "x-helios": _v5_helios(ts),
+            "x-medusa": _v5_medusa(query_hash, f13, ts, who),
+            "x-ss-stub": body_hash.hex().upper(),
+            "x-ss-req-ticket": ticket,
+        })
+    raise ValueError("Unable to select V5 playback signature branch within 1024 tickets")
+
+
+_V5_PLAYER_API = VIDEO_URL
+_V5_PLAYER_API_ALT = VIDEO_URL_ALT
+# 2026-12-22 按 HGTV 1.4.2.9 (com.hgtv.star) 反编译对齐请求形态:
+# 版本 7.4.7.32/74732、channel 69310258a、机型 ALN-AL00/HUAWEI、31 项 query、
+# biz_param device_level=4 + use_server_dns + cold_start_stage、六签名头全发。
+# 签名常量 (SIGN_KEY/MAGIC/SDK v04.10.03) 与 11-17 版一致, 未轮换 (dex 实测)。
+_V5_UA = ("com.phoenix.read/74732 (Linux; U; Android 12; zh_CN; ALN-AL00; "
+          "Build/W528JS; Cronet/TTNetVersion:8d40f833 2026-03-03 "
+          "QuicVersion:21ac1950 2025-11-18)")
+_V5_BIZ_PARAM = {
+    "detail_page_version": 0, "device_level": 4, "disable_digg_stat": False,
+    "disable_video_relate_book": False, "need_all_video_definition": True,
+    "need_mp4_align": False, "use_os_player": False, "use_server_dns": True,
+    "use_server_dns_scene": "cold_start_stage", "video_platform": 1024,
+}
+
+
+def _v5_cdid(cdid=None):
+    global _V5_CDID
+    if cdid:
+        return str(cdid)
+    if _V5_CDID is None:
+        _V5_CDID = str(uuid.uuid4())
+    return _V5_CDID
+
+
+def _hgtv_values(device_id, install_id, cdid=None):
+    """HGTV 1.4.2.9 的 query 参数表 (dex 中 h4.a 静态表 + cdid)。"""
+    return {
+        "iid": str(install_id), "device_id": str(device_id), "ac": "wifi",
+        "channel": "69310258a", "aid": "8662", "app_name": "novelread",
+        "version_code": "74732", "version_name": "7.4.7.32",
         "device_platform": "android", "os": "android", "ssmix": "a",
-        "device_type": "25053RT47C", "device_brand": "Redmi", "language": "zh",
-        "os_api": "36", "os_version": "16", "manifest_version_code": "71332",
-        "resolution": "1280*2772", "dpi": "520", "update_version_code": "71332",
+        "device_type": "ALN-AL00", "device_brand": "HUAWEI", "language": "zh",
+        "os_api": "32", "os_version": "12", "manifest_version_code": "74732",
+        "resolution": "1920*1080", "dpi": "280", "update_version_code": "74732",
         "host_abi": "arm64-v8a", "dragon_device_type": "phone",
-        "pv_player": "71332", "compliance_status": "0",
+        "pv_player": "74732", "compliance_status": "0",
         "need_personal_recommend": "1", "player_so_load": "1",
-        "is_android_pad_screen": "0",
-    }
-    body = ('{"biz_param":{"detail_page_version":0,"device_level":3,'
-            '"disable_digg_stat":false,"need_all_video_definition":true,'
-            '"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,'
-            '"video_platform":1024},"mixed_video_id_map":{"1004":["%s"]}}' % vid)
-    headers = {
-        "User-Agent": APP_UA,
-        "Accept": "application/json; charset=utf-8,application/x-protobuf",
-        "Content-Type": "application/json; charset=UTF-8",
-        "x-xs-from-web": "0",
-        "x-ss-req-ticket": str(int(time.time() * 1000)),
-        "x-tt-request-tag": "t=0;n=0",
-        "sdk-version": "2",
-        "passport-sdk-version": "50561",
-        "x-vc-bdturing-sdk-version": "3.7.2.cn",
+        "is_64_runtime": "true", "is_64_device": "true",
+        "is_x86_device": "false", "is_android_pad_screen": "1",
+        "rom_version": "W528JS release-keys", "cdid": _v5_cdid(cdid),
     }
 
-    def _post():
-        # 先等全局空响应冷却: 上一轮撞到空响应后所有线程都先歇一会,
-        # 别在限流期里继续刷接口 (见 _EMPTY_UNTIL 注释)。
-        _wait_empty_cooldown()
-        r = SESSION.post(VIDEO_URL, params=params, data=body.encode("utf-8"),
-                         headers=headers, timeout=30)
+
+def _xg_rc4(data, key):
+    table = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + table[i] + key[i % len(key)]) % 256
+        table[i] = table[j]
+    i = j = 0
+    result = bytearray(len(data))
+    for index, value in enumerate(data):
+        i = (i + 1) & 0xFF
+        x = table[i]
+        j = (j + x) & 0xFF
+        y = table[j]
+        table[i] = y
+        result[index] = value ^ table[(y + y) & 0xFF]
+    return result
+
+
+def _encrypt_gorgon(body, query, khronos):
+    """X-Gorgon (与蜘蛛 _encrypt_gorgon 一致, body 为实际发送的字节)。"""
+    xg_rand = random.randint(0, 0xFFFF)
+    body_md5 = hashlib.md5(body).hexdigest() if body else ""
+    data = bytearray(hashlib.md5(query.encode()).digest()[:4])
+    data += bytes.fromhex(body_md5)[:4] if body_md5 else b"\0\0\0\0"
+    data += b"\0\0\0\0" + (67764992).to_bytes(4, "little") + khronos.to_bytes(4, "big")
+    key = bytes((0x4A, 320 & 0xFF, 0x16, (xg_rand >> 8) & 0xFF, 0x47, 0x6C, 1, xg_rand & 0xFF))
+    result = _xg_rc4(data, key)
+    for index, value in enumerate(result):
+        value = ((value >> 4) | (value << 4)) & 0xFF
+        following = result[index + 1] if index + 1 < len(result) else result[0]
+        rev = int(f"{following ^ value:08b}"[::-1], 2)
+        result[index] = (~(rev ^ 20)) & 0xFF
+    return (b"\x84\x04" + xg_rand.to_bytes(2, "little") + (320).to_bytes(2, "little") + result).hex()
+
+
+def _v5_build_request(base, payload, device_id, install_id, cdid=None, now_ms=None):
+    """v5 签名 POST 请求 (HGTV 1.4.2.9 形态): 返回 (url, headers, gzip_body)。
+    六签名头全发: medusa/helios/khronos (v5) + ladon/argus/gorgon。"""
+    body = gzip.compress(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        compresslevel=9, mtime=0)
+    values = _hgtv_values(device_id, install_id, cdid)
+    url, signed = _v5_sign_playback(
+        base, values, body,
+        now_ms if now_ms is not None else int(time.time() * 1000))
+    khronos = int(signed["x-khronos"])
+    query = url.split("?", 1)[1] if "?" in url else ""
+    headers = dict(signed)
+    headers.update({
+        "User-Agent": _V5_UA,
+        "Accept": "application/json; charset=utf-8,application/x-protobuf",
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Encoding": "gzip",
+        "sdk-version": "2", "passport-sdk-version": "5051452", "lc": "101",
+        "x-vc-bdturing-sdk-version": "4.0.3.cn", "x-ss-dp": "8662",
+        "x-tt-store-region": "cn-gd", "x-tt-store-region-src": "did",
+        "x-xs-from-web": "0",
+        "x-tt-trace-id": "00-%s-%s-01" % (uuid.uuid4().hex, uuid.uuid4().hex[:16]),
+        "x-ladon": base64.b64encode(os.urandom(4)).decode(),
+        "x-argus": base64.b64encode(khronos.to_bytes(4, "little")).decode(),
+        "x-gorgon": _encrypt_gorgon(body, query, khronos),
+        "x-reading-request": "%s-%d" % (
+            signed["x-ss-req-ticket"], random.randint(0, 0xFFFFFFFF)),
+    })
+    return url, headers, body
+
+
+def _v5_build_playback_request(vid, device_id, install_id, cdid=None, base=None, now_ms=None):
+    """取流请求: biz_param + mixed_video_id_map (HGTV q0 同款 body)。"""
+    payload = {
+        "biz_param": dict(_V5_BIZ_PARAM),
+        "dr_scene": "player",
+        "mixed_video_id_map": {"1004": [str(vid)]},
+    }
+    return _v5_build_request(base or _V5_PLAYER_API, payload,
+                             device_id, install_id, cdid, now_ms)
+
+# ----------------------------------------------------------------------------
+# 设备注册 (2026-12-22 补齐; 2026-11-19 hongguoTV DeviceRegister.kt 同款,
+# HGTV 1.4.2.9 dex 实测同路径同参数): 未注册设备调 v5 取流一律 200+0 字节。
+# 旧版下载器没有注册这一步, 固定 id 一旦不在服务端注册表里就全集空响应。
+# ----------------------------------------------------------------------------
+_TT_MAGIC = bytes([0x74, 0x63, 0x05, 0x10, 0x00, 0x00])
+_TT_KDF_SALT = bytes.fromhex(
+    "4dd4c2e6b83162090e52b3c7a6733ba4"
+    "1cb2462b829ab58a196b39db57177524"
+    "f49baf7f08e8d68d26a72e37c1a95a2f"
+    "1f05a51892aef2949732b62a38aadd58"
+)
+
+
+def _tt_encrypt(data):
+    """ttEncrypt: MAGIC || rnd[32] || AES-128-CBC(SHA512(SHA512(rnd)+SALT)
+    前 32 字节, PKCS7(SHA512(data)||data))。"""
+    rnd = os.urandom(32)
+    derived = hashlib.sha512(hashlib.sha512(rnd).digest() + _TT_KDF_SALT).digest()
+    body = hashlib.sha512(data).digest() + data
+    pad = 16 - (len(body) % 16)
+    body += bytes([pad]) * pad
+    aes = _PureAES(derived[:16])
+    out = bytearray()
+    prev = derived[16:32]
+    for i in range(0, len(body), 16):
+        blk = bytes(a ^ b for a, b in zip(body[i:i + 16], prev))
+        enc = aes.encrypt_block(blk)
+        out.extend(enc)
+        prev = enc
+    return _TT_MAGIC + rnd + bytes(out)
+
+
+def _register_device_pair():
+    """匿名设备注册: POST log5-applog-lf.fqnovel.com/service/2/device_register/,
+    无签名头, body = ttEncrypt(gzip(JSON))。成功返回 (device_id, install_id)。"""
+    try:
+        now = int(time.time() * 1000)
+        header = {
+            "display_name": "红果免费短剧", "update_version_code": 73932,
+            "manifest_version_code": 73932, "app_version_minor": "7.3.9.32",
+            "aid": 8662, "channel": "69310258a", "package": "com.phoenix.read",
+            "app_version": "7.3.9.32", "version_code": 73932,
+            "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo", "sdk_target_version": 29,
+            "git_hash": "3a88f4e", "os": "Android", "os_version": "12", "os_api": 32,
+            "device_model": "AOSP on Intel Platform", "device_brand": "SAMSUNG",
+            "device_manufacturer": "Intel", "cpu_abi": "arm64-v8a",
+            "release_build": "b5e187f", "density_dpi": 360, "display_density": "mdpi",
+            "resolution": "1440x2560", "language": "zh", "timezone": 8,
+            "access": "wifi", "not_request_sender": 0, "carrier": "CHINA MOBILE",
+            "mcc_mnc": "46000", "rom": "eng.root.20231116.160340",
+            "rom_version": "W528JS release-keys", "cdid": str(uuid.uuid4()),
+            "sig_hash": "56a962410c494bbaf0b58dba20cae56f",
+            "openudid": uuid.uuid4().hex[:16], "clientudid": str(uuid.uuid4()),
+            "ipv6_list": [], "region": "CN", "tz_name": "Asia/Shanghai",
+            "tz_offset": 28800, "sim_region": "cn", "sim_serial_number": [],
+            "oaid_may_support": False, "req_id": str(uuid.uuid4()),
+            "device_platform": "android",
+            "custom": {"account_region_src": "fallback", "host_bit": 64,
+                       "account_region": "cn", "dragon_device_type": "pad"},
+            "pre_installed_channel": "", "apk_first_install_time": now,
+            "is_system_app": 0, "sdk_flavor": "china", "guest_mode": 0,
+        }
+        payload = json.dumps(
+            {"magic_tag": "ss_app_log", "header": header, "_gen_time": now},
+            ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = _tt_encrypt(gzip.compress(payload, mtime=0))
+        resp = SESSION.post(
+            "https://log5-applog-lf.fqnovel.com/service/2/device_register/"
+            "?tt_data=a&cronet_version=8d40f833_2026-03-03"
+            "&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1",
+            data=body,
+            headers={
+                "User-Agent": "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)",
+                "Content-Type": "application/octet-stream;tt-data=a",
+                "log-encode-type": "gzip", "x-ss-dp": "8662",
+                "x-ss-req-ticket": str(now), "x-vc-bdturing-sdk-version": "4.0.3.cn",
+                "lc": "101", "sdk-version": "2", "passport-sdk-version": "5051452",
+                "x-neptune": "-8|50:51:59:30:40:47:49:39",
+                "x-ss-stub": hashlib.md5(body).hexdigest().upper(),
+            },
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            did = str(data.get("device_id_str") or data.get("device_id") or "")
+            iid = str(data.get("install_id_str") or data.get("install_id") or "")
+            if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
+                return did, iid
+    except Exception:
+        pass
+    return None
+
+
+# 当前设备对: 先用上次注册保存的 (hongguo_device.json, 与脚本同目录),
+# 没有再用传入的 (默认固定 id), 空响应后注册新号轮换 (30 秒节流) 并保存。
+# 2026-12-22 实测: 固定 id 已被服务端拒 (空响应), 新注册的号可用;
+# 短时间内反复注册会被限 (注册直接失败/新号也空), 所以注册号要复用。
+_DEVICE_LOCK = threading.Lock()
+_DEVICE_STATE = {"pair": None, "registered": False, "last_rotate": 0.0}
+
+
+def _device_state_path():
+    return os.path.join(_app_dir(), "hongguo_device.json")
+
+
+def _load_saved_pair():
+    try:
+        with open(_device_state_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        did, iid = str(d.get("device_id") or ""), str(d.get("install_id") or "")
+        if did.isdigit() and iid.isdigit():
+            return did, iid
+    except Exception:
+        pass
+    return None
+
+
+def _save_pair(pair):
+    try:
+        with open(_device_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"device_id": pair[0], "install_id": pair[1]}, f)
+    except Exception:
+        pass
+
+
+def _current_pair(device_id, install_id):
+    with _DEVICE_LOCK:
+        pair = _DEVICE_STATE["pair"]
+        if pair is None:
+            saved = _load_saved_pair()
+            if saved:
+                pair = saved
+                _DEVICE_STATE["registered"] = True
+                log(f"复用已保存设备 device_id={pair[0]} (hongguo_device.json)")
+            else:
+                pair = (str(device_id), str(install_id))
+            _DEVICE_STATE["pair"] = pair
+        return pair
+
+
+def _rotate_device():
+    """注册新设备号并切换; 30 秒内只轮换一次。返回新 pair 或 None。"""
+    with _DEVICE_LOCK:
+        if time.time() - _DEVICE_STATE["last_rotate"] < 30:
+            return _DEVICE_STATE["pair"]
+        _DEVICE_STATE["last_rotate"] = time.time()
+    log("当前设备取流空响应 (已被服务端拒), 注册新设备轮换...")
+    pair = _register_device_pair()
+    if pair is None:
+        log("设备注册失败, 继续用当前 device_id 重试")
+        return None
+    with _DEVICE_LOCK:
+        _DEVICE_STATE["pair"] = pair
+        _DEVICE_STATE["registered"] = True
+    _save_pair(pair)
+    log(f"已注册新设备 device_id={pair[0]} iid={pair[1]} (已保存复用)")
+    return pair
+
+
+class _EmptyResponseError(RuntimeError):
+    pass
+
+
+def _signed_post(base_list, payload, device_id, install_id, desc):
+    """对多个机房依次发 v5 签名 POST, 返回首个非空 JSON; 全空抛
+    _EmptyResponseError。"""
+    last_err = RuntimeError(f"{desc} 未请求")
+    saw_empty = False
+    for base in base_list:
+        try:
+            url, headers, body = _v5_build_request(
+                base, payload, device_id, install_id)
+        except Exception as e:
+            last_err = e
+            continue
+        r = SESSION.post(url, headers=headers, data=body, timeout=30)
         r.raise_for_status()
-        # 服务端有时返回 HTTP 200 但 body 为空 (实测 2026-10-28 同一 vid
-        # 连试 8 次, 3 次成功 5 次空响应; 高峰期连试 30 次全空, 疑似
-        # 服务端限流/抖动), 直接 r.json() 只会报没头没尾的 "Expecting
-        # value: line 1 column 1"。这里先验 body, 空响应按可重试失败
-        # 处理, 同时触发全局冷却, 交给 retry()/上层重试。
         if not r.content:
             _mark_empty_response()
-            raise RuntimeError(
-                f"video_model 返回空响应 (HTTP {r.status_code}, 0 字节, "
-                f"疑似服务端限流/抖动)")
+            saw_empty = True
+            last_err = _EmptyResponseError(
+                f"{desc} 返回空响应 (HTTP {r.status_code}, 0 字节, {base})")
+            continue
         try:
             return r.json()
         except ValueError as e:
-            raise RuntimeError(
-                f"video_model 返回非 JSON (HTTP {r.status_code}, "
+            last_err = RuntimeError(
+                f"{desc} 返回非 JSON (HTTP {r.status_code}, "
                 f"{len(r.content)} 字节, 开头: {r.content[:80]!r}): {e}")
+            continue
+    raise last_err
 
-    # 慢速重试: 内层 5 次、间隔 2/4/6/8 秒 (旧版 3 次只隔 0.6/1.2 秒,
-    # 空响应期里等于连刷, 更容易被限流)。
-    resp = retry(_post, times=5, desc="video_model", base_delay=2.0)
+
+def fetch_detail_api(series_id, device_id=None, install_id=None):
+    """详情 API (2026-12-22): POST multi_video_detail/preload/v1 (v5 签名),
+    返回 {series_name, series_intro, episode_cnt, episode_right_text,
+    series_cover, vid_list:[数字 vid...]}。官网 SSR 的 vid_list 已变成
+    只给前 3 集的 v1_ token, 全集列表只能走这个接口 (沙箱实测 220 集)。"""
+    pair = _current_pair(device_id or DEFAULT_DEVICE_ID,
+                          install_id or DEFAULT_INSTALL_ID)
+    payload = {"series_id": str(series_id)}
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = _signed_post(
+                (DETAIL_API_URL, DETAIL_API_URL_ALT), payload,
+                pair[0], pair[1], "详情API")
+            break
+        except _EmptyResponseError:
+            if attempt == 0:
+                new_pair = _rotate_device()
+                if new_pair and new_pair != pair:
+                    pair = new_pair
+                    continue
+            raise
+    data = (resp or {}).get("data") or {}
+    entry = data.get(str(series_id)) or next(
+        (v for v in data.values() if isinstance(v, dict)), {})
+    vd = entry.get("video_data") or {}
+    rows = [r for r in (vd.get("video_list") or []) if isinstance(r, dict)]
+    rows.sort(key=lambda r: r.get("vid_index") or 0)
+    vids = [str(r["vid"]) for r in rows if str(r.get("vid") or "").isdigit()]
+    if not vids:
+        return None
+    return {
+        "series_name": vd.get("series_title") or vd.get("series_name"),
+        "series_intro": vd.get("series_intro"),
+        "series_cover": vd.get("series_cover"),
+        "episode_cnt": vd.get("episode_cnt") or len(vids),
+        "episode_right_text": vd.get("episode_right_text"),
+        "vid_list": vids,
+    }
+
+
+def video_model(vid, device_id, install_id):
+    """取流: v5 签名 POST multi_video_model/player/v1, 返回 video_model dict。
+
+    2026-11-17: 服务端开始验签, 无签名/旧签名请求一律回 HTTP 200 + 0 字节。
+    2026-12-22: 按 HGTV 1.4.2.9 对齐请求形态 (版本/参数/六签名头/三机房),
+    并补设备注册: 当前设备号全机房空响应时注册新号轮换再试一轮。
+    """
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(str(vid))
+    if cached is not None:
+        return cached
+    pair = _current_pair(device_id, install_id)
+    payload = {
+        "biz_param": dict(_V5_BIZ_PARAM),
+        "dr_scene": "player",
+        "mixed_video_id_map": {"1004": [str(vid)]},
+    }
+    resp = None
+    for attempt in range(2):
+        def _post(pair=pair):
+            _wait_empty_cooldown()
+            return _signed_post(VIDEO_HOSTS, payload, pair[0], pair[1],
+                                "video_model")
+        try:
+            # 首轮只试 2 次: 未注册设备全机房空响应是确定性的, 早点轮换
+            # 注册新号; 轮换后慢速重试 5 次、间隔 2/4/6/8 秒。
+            resp = retry(_post, times=2 if attempt == 0 else 5,
+                         desc="video_model", base_delay=2.0)
+            break
+        except RuntimeError as e:
+            if attempt == 0 and "空响应" in str(e):
+                new_pair = _rotate_device()
+                if new_pair and new_pair != pair:
+                    pair = new_pair
+                    continue
+            raise
     data = resp.get("data")
     if not data:
         raise RuntimeError(f"video_model data empty: {str(resp)[:300]}")
-    entry = data.get(vid)
-    if entry is None:
+    return _extract_model(data, vid)
+
+
+def _extract_model(data, vid):
+    """从取流响应 data 里取出某 vid 的 video_model dict (形态容错:
+    data[vid] / data.video_model_data[vid] / data["1004"][vid],
+    video_model 为 dict 或 JSON 字符串)。"""
+    if isinstance(data, dict) and isinstance(data.get("video_model_data"), dict):
+        data = data["video_model_data"]
+    if isinstance(data, dict) and isinstance(data.get("1004"), dict):
+        data = data["1004"]
+    entry = data.get(str(vid)) if isinstance(data, dict) else None
+    if entry is None and isinstance(data, dict):
         entry = next((v for v in data.values() if isinstance(v, (dict, list))), data)
         if isinstance(entry, list):
             entry = entry[0] if entry else {}
     model = entry.get("video_model") if isinstance(entry, dict) else None
     if isinstance(model, str):
         model = json.loads(model)
-    if not model:
+    if not model and isinstance(data, dict):
         model = data.get("video_model")
+        if isinstance(model, str):
+            model = json.loads(model)
     if not model:
         raise RuntimeError("video_model empty")
     return model
+
+
+# 取流模型缓存: 整剧下载前按 15 集一批预取 (HGTV 同款批量队列),
+# 84 集只要 6 次取流请求而不是 84 次, 大幅降低撞限流/烧设备号的概率。
+_MODEL_CACHE = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def prefetch_models(vids, device_id, install_id):
+    """批量预取 video_model 到缓存; 失败的批次留给单集下载时再试。"""
+    todo = [str(v) for v in vids if str(v) not in _MODEL_CACHE]
+    if not todo:
+        return
+    pair = _current_pair(device_id, install_id)
+    got = 0
+    for i in range(0, len(todo), 15):
+        batch = todo[i:i + 15]
+        payload = {
+            "biz_param": dict(_V5_BIZ_PARAM),
+            "dr_scene": "player",
+            "mixed_video_id_map": {"1004": batch},
+        }
+        resp = None
+        for attempt in range(2):
+            try:
+                resp = _signed_post(VIDEO_HOSTS, payload, pair[0], pair[1],
+                                    "video_model批量")
+                break
+            except _EmptyResponseError:
+                if attempt == 0:
+                    new_pair = _rotate_device()
+                    if new_pair and new_pair != pair:
+                        pair = new_pair
+                        continue
+                log(f"批量取流空响应 (第 {i // 15 + 1} 批 {len(batch)} 集), "
+                    f"下载时逐集再试")
+            except Exception as e:
+                log(f"批量取流失败 (第 {i // 15 + 1} 批): {e}, 下载时逐集再试")
+                break
+        data = (resp or {}).get("data") or {}
+        for vid in batch:
+            try:
+                model = _extract_model(data, vid)
+            except Exception:
+                continue
+            with _MODEL_CACHE_LOCK:
+                _MODEL_CACHE[vid] = model
+            got += 1
+        if i + 15 < len(todo):
+            time.sleep(1.0)
+    log(f"批量取流预取: {got}/{len(todo)} 集模型已缓存")
 
 
 def _find_key(obj, key):
@@ -956,23 +1878,72 @@ def ffmpeg_decrypt(enc_path, out_path, key):
     return not _still_encrypted(out_path)
 
 
-def _stream_download(url, path):
-    """流式下载到文件 (带简单进度), 返回字节数。"""
+def _stream_download(url, path, segments=4):
+    """下载到文件, 返回字节数。CDN 单连接限速明显 (实测约 0.8MB/s),
+    支持 Range 时切 segments 段并行下载 (实测约 1.8 倍), 不支持则单流。"""
     headers = {"User-Agent": MEDIA_UA, "Referer": "https://novel.snssdk.com/"}
 
-    def _dl():
+    def _single():
         total = 0
         with SESSION.get(url, headers=headers, timeout=180, stream=True) as r:
             r.raise_for_status()
             expected = int(r.headers.get("Content-Length") or 0)
             with open(path, "wb") as f:
-                for chunk in r.iter_content(chunk_size=256 * 1024):
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
                     if chunk:
                         f.write(chunk)
                         total += len(chunk)
         if expected and total != expected:
             raise RuntimeError(f"下载不完整: {total}/{expected}")
         return total
+
+    def _segmented(size):
+        bounds = [(size * i // segments,
+                   size * (i + 1) // segments - 1) for i in range(segments)]
+        errors = []
+
+        def _part(start, end):
+            try:
+                h = dict(headers)
+                h["Range"] = f"bytes={start}-{end}"
+                got = 0
+                with SESSION.get(url, headers=h, timeout=180, stream=True) as r:
+                    if r.status_code != 206:
+                        raise RuntimeError(f"Range 请求回 {r.status_code}")
+                    with open(path, "r+b") as f:
+                        f.seek(start)
+                        for chunk in r.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                                got += len(chunk)
+                if got != end - start + 1:
+                    raise RuntimeError(f"分段不完整: {got}/{end - start + 1}")
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        with open(path, "wb") as f:
+            f.truncate(size)
+        threads = [threading.Thread(target=_part, args=b) for b in bounds]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise RuntimeError(f"分段下载失败: {errors[0]}")
+        return size
+
+    def _dl():
+        if segments > 1:
+            try:
+                r = SESSION.head(url, headers=headers, timeout=30,
+                                 allow_redirects=True)
+                size = int(r.headers.get("Content-Length") or 0)
+                if (r.status_code == 200 and size >= 2 * 1024 * 1024
+                        and "bytes" in (r.headers.get("Accept-Ranges") or "")):
+                    return _segmented(size)
+            except Exception:
+                pass  # 探不到大小/不支持 Range 就走单流
+        return _single()
 
     return retry(_dl, desc="媒体下载")
 
@@ -1310,23 +2281,31 @@ def _download_episodes(eps, vids, outdir, want_q, device_id, install_id, overwri
     ok, fail = 0, []
     failed_eps = set()
     total = len(vids)
+    # 先批量预取全部待下集数的取流模型 (15 集/次请求), 再逐集下载;
+    # 已存在且不覆盖的集数不用取流。
+    todo_vids = []
+    for n in eps:
+        path = os.path.join(outdir, f"第{n:02d}集.mp4")
+        if overwrite or not (os.path.isfile(path) and os.path.getsize(path) > 1024):
+            todo_vids.append(vids[n - 1])
+    if todo_vids:
+        prefetch_models(todo_vids, device_id, install_id)
 
     def _run_one(n):
         vid = vids[n - 1]
         path = os.path.join(outdir, f"第{n:02d}集.mp4")
+        log(f"[{n}/{total}] vid={vid} 请求 {want_q}p 下载中...")
         q, size, _meta, method = download_episode_to_file(
             vid, want_q, device_id, install_id, path, retries=retries)
         return n, vid, path, q, size, method
 
     jobs = []
     for n in eps:
-        vid = vids[n - 1]
         path = os.path.join(outdir, f"第{n:02d}集.mp4")
         if os.path.exists(path) and not overwrite:
             log(f"[{n}/{total}] 跳过已存在: {path}")
             ok += 1
             continue
-        log(f"[{n}/{total}] vid={vid} 请求 {want_q}p 下载中...")
         jobs.append(n)
 
     if jobs:
@@ -1511,6 +2490,39 @@ def run_interactive(first_id=None, is_vid=False, outdir_base="downloads",
                               max_workers=max_workers, retries=retries)
 
 
+def run_probe(series_id, device_id, install_id):
+    """链路探针: 注册/详情/取流各一行, 供现场确认哪一层断了。"""
+    log(f"=== 红果短剧下载器 v{__VERSION__} 探针 series_id={series_id} ===")
+    pair = _register_device_pair()
+    log(f"[1/3] 设备注册: {'OK device_id=' + pair[0] if pair else 'FAIL'}")
+    if pair:
+        with _DEVICE_LOCK:
+            _DEVICE_STATE["pair"] = pair
+            _DEVICE_STATE["registered"] = True
+        _save_pair(pair)
+    detail = None
+    try:
+        detail = fetch_detail(series_id)
+        vids = (detail or {}).get("vid_list") or []
+        log(f"[2/3] 详情全集列表: {'OK ' + str(len(vids)) + ' 集' if vids else 'FAIL 空'}"
+            f" ({(detail or {}).get('series_name')})")
+    except Exception as e:
+        log(f"[2/3] 详情全集列表: FAIL {e}")
+    vids = (detail or {}).get("vid_list") or []
+    if not vids:
+        log("[3/3] 取流: SKIP (无 vid)")
+        return 1
+    try:
+        model = video_model(str(vids[0]), device_id, install_id)
+        rows = _video_rows(model)
+        log(f"[3/3] 取流第 1 集: OK {len(rows)} 档 "
+            f"{[q for q, _ in rows]} 时长 {model.get('video_duration')}s")
+        return 0
+    except Exception as e:
+        log(f"[3/3] 取流第 1 集: FAIL {e}")
+        return 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="红果短剧下载器 (csp_HongGuo 逆向): 按 series_id / vid 解密下载")
@@ -1524,7 +2536,8 @@ def main(argv=None):
                     help="清晰度: 2160/1440/1080/720/576/540/480/360 (默认 1080, 无此档自动兜底)")
     ap.add_argument("-e", "--episodes", default="all",
                     help="集数范围: all / 1 / 1-5 / 1,3,5 (默认 all)")
-    ap.add_argument("-o", "--outdir", default="downloads", help="输出目录 (默认 downloads)")
+    ap.add_argument("-o", "--outdir", default="downloads",
+                    help="输出目录 (默认脚本同目录下的 downloads; 相对路径按脚本目录算)")
     ap.add_argument("-t", "--threads", default=None, type=int,
                     help="同时下载的集数/线程数: 1-16 (默认 5, 1=单线程顺序下载; "
                          "交互模式下不带 -t 时会提示输入线程数, 带 -t 则直接用该值)")
@@ -1532,6 +2545,9 @@ def main(argv=None):
                     help="单集下载失败后自动重试次数: 0-20 (默认 10, 即首次失败后"
                          "最多再试 10 次, 共 11 次尝试; 0=不重试)")
     ap.add_argument("--list", action="store_true", help="只打印剧信息和集列表, 不下载")
+    ap.add_argument("--probe", action="store_true",
+                    help="只做链路探针 (注册/详情/取流各一行结果), 不下载; "
+                         "给 series_id 时测该剧, 不给用内置测试剧")
     ap.add_argument("--device-id", default="", help="固定 device_id (默认用内置固定值 41154853790009)")
     ap.add_argument("--install-id", default="", help="固定 install_id/iid (默认用内置固定值 41154853794105)")
     ap.add_argument("--overwrite", action="store_true", help="已存在文件也重新下载")
@@ -1542,8 +2558,15 @@ def main(argv=None):
 
     device_id = args.device_id or DEFAULT_DEVICE_ID
     install_id = args.install_id or DEFAULT_INSTALL_ID
+    if args.probe:
+        return run_probe(extract_id(args.id) if args.id else "7699809932706597913",
+                         device_id, install_id)
     want_q = re.search(r"\d+", str(args.quality))
     want_q = want_q.group(0) if want_q else "1080"
+    # 相对输出目录按脚本所在目录算 (默认就是脚本同目录下的 downloads),
+    # 不随启动时的当前目录漂移。
+    if not os.path.isabs(args.outdir):
+        args.outdir = os.path.join(_app_dir(), args.outdir)
 
     # 交互模式: 显式 -i, 或不带 id 启动, 或只给了 id 没给任何下载选项
     # (只给 id 时也进交互: 依次问集数/分辨率/线程数, id 已预填不用重输。
