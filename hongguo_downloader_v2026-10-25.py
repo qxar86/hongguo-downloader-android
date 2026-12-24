@@ -114,7 +114,7 @@ APP_UA = ("com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; "
 MEDIA_UA = "com.phoenix.read/71332"
 QUALITY_ORDER = ["2160", "1440", "1080", "720", "576", "540", "480", "360"]
 
-__VERSION__ = "2026-12-22.4"  # 每次改动加一档, 启动时打印, 供截图核对版本
+__VERSION__ = "2026-12-24.3"  # 每次改动加一档, 启动时打印, 供截图核对版本
 
 # 固定设备标识 (2026-10-28 用户提供, 替换原来每次随机生成的):
 # 之前每次启动都随机生成 device_id/install_id, 现在默认用下面这组固定值
@@ -125,6 +125,11 @@ DEFAULT_INSTALL_ID = "41154853794105"
 
 SESSION = requests.Session()
 SESSION.headers.update({"Accept-Encoding": "identity"})
+# 默认连接池 pool_maxsize=10: 5 线程 x 4 分段 = 20 条连接会排队/被丢弃重连,
+# 实测聚合速度反而减半。放大连接池到 64。
+_adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=64)
+SESSION.mount("https://", _adapter)
+SESSION.mount("http://", _adapter)
 
 # --- video_model 空响应风暴的全局冷却 (2026-10-28 漫剧实测) -------------
 # 服务端有时进入"HTTP 200 但 body 0 字节"的空响应期 (同一 vid 连试 30 次
@@ -829,6 +834,7 @@ assert len(_V5_SBOX) == 1024 and len(_V5_HASH_TABLE) == 64
 _PROCESS_NONCE = base64.urlsafe_b64encode(os.urandom(18)).decode()
 _PROCESS_STARTED = int(time.time() * 1000)
 _V5_CDID = None  # 进程内复用一个 cdid（模拟已注册设备身份）
+_IDENTITY = None  # 持久化注册身份 (hongguo_device.json), 见 _ensure_identity
 
 # ---------------------------------------------------------------- 基础运算
 _MASK32 = 0xFFFFFFFF
@@ -1077,9 +1083,6 @@ def _v5_medusa_message(query_hash, f13, ts, who):
         (12, ts, "sint"), (13, f13), (14, query_hash[0:6]),
         (15, _v5_proto([(1, 1, "sint"), (2, 694367, "sint"),
                         (3, 694367, "sint"), (5, 694367, "sint")])),
-        # 字段 21 是取流放行的关键 (2026-12-22 实测隔离): 旧值 377 时
-        # model 接口一律 200+0 字节 (详情接口却正常), 改 HGTV 1.4.2.9 的
-        # 369 后立即出五档。字段 15/品牌单改都无效, 只是顺手对齐 HGTV。
         (17, ts, "sint"), (20, "none"), (21, 369, "sint"), (23, env),
         (24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}'),
     ])
@@ -1141,7 +1144,7 @@ def _v5_encode(value):
                .replace("(", "%28").replace(")", "%29"))
 
 
-def _v5_sign_playback(base, values, body, now_ms):
+def _v5_sign_playback(base, values, body, now_ms, plain_body=False):
     if not isinstance(base, str) or len(base) > 8192 or any(c in base for c in " \t\n?#"):
         raise TypeError("V5 base must be an HTTPS URL without query or fragment")
     parsed = urllib.parse.urlparse(base)
@@ -1161,13 +1164,15 @@ def _v5_sign_playback(base, values, body, now_ms):
             raise TypeError("V5 %s is required and must be bounded" % key)
     if who.get("aid") is not None and who.get("aid") != "8662":
         raise TypeError("V5 aid must be 8662")
-    if not isinstance(body, (bytes, bytearray)) or len(body) < 18 or len(body) > 2 * 1024 * 1024 \
-            or body[0:3] != b"\x1f\x8b\x08":
-        raise TypeError("V5 body must be a bounded gzip Buffer")
-    try:
-        gzip.decompress(bytes(body))
-    except Exception as exc:
-        raise TypeError("V5 body must contain valid bounded gzip data") from exc
+    if not isinstance(body, (bytes, bytearray)) or len(body) < 2 or len(body) > 2 * 1024 * 1024:
+        raise TypeError("V5 body must be bounded bytes")
+    if not plain_body:
+        if body[0:3] != b"\x1f\x8b\x08":
+            raise TypeError("V5 body must be a bounded gzip Buffer")
+        try:
+            gzip.decompress(bytes(body))
+        except Exception as exc:
+            raise TypeError("V5 body must contain valid bounded gzip data") from exc
     ts = now_ms // 1000
     body_hash = hashlib.md5(bytes(body)).digest()
     if "ts" in who:
@@ -1218,13 +1223,16 @@ def _v5_cdid(cdid=None):
 
 
 def _hgtv_values(device_id, install_id, cdid=None):
-    """HGTV 1.4.2.9 的 query 参数表 (dex 中 h4.a 静态表 + cdid)。"""
-    return {
+    """HGTV 1.4.2.9 的 query 参数表 (dex 中 h4.a 静态表 + 身份字段)。
+    机型/cdid/klink_egdi 取自持久化身份, 与注册时一致 (身份自洽)。"""
+    ident = _IDENTITY or {}
+    values = {
         "iid": str(install_id), "device_id": str(device_id), "ac": "wifi",
         "channel": "69310258a", "aid": "8662", "app_name": "novelread",
         "version_code": "74732", "version_name": "7.4.7.32",
         "device_platform": "android", "os": "android", "ssmix": "a",
-        "device_type": "ALN-AL00", "device_brand": "HUAWEI", "language": "zh",
+        "device_type": ident.get("device_type") or "ALN-AL00",
+        "device_brand": "HUAWEI", "language": "zh",
         "os_api": "32", "os_version": "12", "manifest_version_code": "74732",
         "resolution": "1920*1080", "dpi": "280", "update_version_code": "74732",
         "host_abi": "arm64-v8a", "dragon_device_type": "phone",
@@ -1232,8 +1240,12 @@ def _hgtv_values(device_id, install_id, cdid=None):
         "need_personal_recommend": "1", "player_so_load": "1",
         "is_64_runtime": "true", "is_64_device": "true",
         "is_x86_device": "false", "is_android_pad_screen": "1",
-        "rom_version": "W528JS release-keys", "cdid": _v5_cdid(cdid),
+        "rom_version": "W528JS release-keys",
+        "cdid": cdid or ident.get("cdid") or _v5_cdid(),
     }
+    if ident.get("klink_egdi"):
+        values["klink_egdi"] = ident["klink_egdi"]
+    return values
 
 
 def _xg_rc4(data, key):
@@ -1271,27 +1283,32 @@ def _encrypt_gorgon(body, query, khronos):
     return (b"\x84\x04" + xg_rand.to_bytes(2, "little") + (320).to_bytes(2, "little") + result).hex()
 
 
-def _v5_build_request(base, payload, device_id, install_id, cdid=None, now_ms=None):
+def _v5_build_request(base, payload, device_id, install_id, cdid=None, now_ms=None, plain_body=False):
     """v5 签名 POST 请求 (HGTV 1.4.2.9 形态): 返回 (url, headers, gzip_body)。
     六签名头全发: medusa/helios/khronos (v5) + ladon/argus/gorgon。"""
-    body = gzip.compress(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-        compresslevel=9, mtime=0)
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = raw if plain_body else gzip.compress(raw, compresslevel=9, mtime=0)
     values = _hgtv_values(device_id, install_id, cdid)
     url, signed = _v5_sign_playback(
         base, values, body,
-        now_ms if now_ms is not None else int(time.time() * 1000))
+        now_ms if now_ms is not None else int(time.time() * 1000),
+        plain_body=plain_body)
     khronos = int(signed["x-khronos"])
     query = url.split("?", 1)[1] if "?" in url else ""
     headers = dict(signed)
+    ident = _IDENTITY or {}
+    cookies = ident.get("cookies") or {}
+    if cookies:
+        # HGTV 匿名模式: Cookie 头 = 注册响应 Set-Cookie 收集的 registered-cookies
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
     headers.update({
-        "User-Agent": _V5_UA,
+        "User-Agent": _identity_ua(),
         "Accept": "application/json; charset=utf-8,application/x-protobuf",
         "Content-Type": "application/json; charset=utf-8",
-        "Content-Encoding": "gzip",
         "sdk-version": "2", "passport-sdk-version": "5051452", "lc": "101",
         "x-vc-bdturing-sdk-version": "4.0.3.cn", "x-ss-dp": "8662",
-        "x-tt-store-region": "cn-gd", "x-tt-store-region-src": "did",
+        "x-tt-store-region": cookies.get("store-region") or "cn-gd",
+        "x-tt-store-region-src": cookies.get("store-region-src") or "did",
         "x-xs-from-web": "0",
         "x-tt-trace-id": "00-%s-%s-01" % (uuid.uuid4().hex, uuid.uuid4().hex[:16]),
         "x-ladon": base64.b64encode(os.urandom(4)).decode(),
@@ -1300,6 +1317,8 @@ def _v5_build_request(base, payload, device_id, install_id, cdid=None, now_ms=No
         "x-reading-request": "%s-%d" % (
             signed["x-ss-req-ticket"], random.randint(0, 0xFFFFFFFF)),
     })
+    if not plain_body:
+        headers["Content-Encoding"] = "gzip"
     return url, headers, body
 
 
@@ -1346,36 +1365,104 @@ def _tt_encrypt(data):
     return _TT_MAGIC + rnd + bytes(out)
 
 
-def _register_device_pair():
-    """匿名设备注册: POST log5-applog-lf.fqnovel.com/service/2/device_register/,
-    无签名头, body = ttEncrypt(gzip(JSON))。成功返回 (device_id, install_id)。"""
+# ----------------------------------------------------------------------------
+# 注册身份 (2026-12-22 按 HGTV 1.4.2.9 完整复刻): HGTV 把注册当一整套
+# 身份经营 —— device_id/iid/device_token/klink_egdi、注册响应 Set-Cookie
+# (registered-cookies)、cdid/openudid/clientudid、机型 profile 全部持久化,
+# 取流带 Cookie + klink_egdi, 注册与取流机型/品牌/版本自洽, 空响应只换
+# host/path 从不换号。旧版只存一对数字、不带 Cookie、注册机型 AOSP/SAMSUNG
+# 与取流 ALN-AL00/HUAWEI 矛盾、空响应就注册新号 —— 同 IP 下被风控降级。
+# ----------------------------------------------------------------------------
+_DEVICE_MODELS = ["23046PNC9C", "24069RA21C", "23127PN0CC", "2211133C"]
+_DEVICE_LOCK = threading.Lock()
+_DEVICE_STATE = {"pair": None, "registered": False, "last_register": 0.0,
+                 "renewed_this_run": False}
+
+
+def _java_hash(s):
+    h = 0
+    for ch in s:
+        h = (31 * h + ord(ch)) & 0xFFFFFFFF
+    return h - 0x100000000 if h >= 0x80000000 else h
+
+
+def _device_state_path():
+    return os.path.join(_app_dir(), "hongguo_device.json")
+
+
+def _identity_ua():
+    dtype = (_IDENTITY or {}).get("device_type") or "ALN-AL00"
+    return ("com.phoenix.read/74732 (Linux; U; Android 12; zh_CN; "
+            f"{dtype}; Build/W528JS; Cronet/TTNetVersion:8d40f833 2026-03-03 "
+            "QuicVersion:21ac1950 2025-11-18)")
+
+
+def _load_identity():
+    try:
+        with open(_device_state_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if str(d.get("device_id") or "").isdigit() and str(d.get("install_id") or "").isdigit():
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def _save_identity(ident):
+    try:
+        with open(_device_state_path(), "w", encoding="utf-8") as f:
+            json.dump(ident, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _identity_complete(ident):
+    return bool(ident and ident.get("device_token") and ident.get("cookies")
+                and ident.get("cdid") and ident.get("device_type"))
+
+
+def _register_identity(old=None):
+    """匿名设备注册 (HGTV h1.b0 同款): profile 自洽的 header, 收集响应
+    Set-Cookie + device_token/klink_egdi。old 存在时带旧 device_id/
+    install_id/klink_egdi 做续期注册。成功返回完整身份 dict 并落盘。"""
+    global _IDENTITY
     try:
         now = int(time.time() * 1000)
+        cdid = (old or {}).get("cdid") or str(uuid.uuid4())
+        openudid = (old or {}).get("openudid") or uuid.uuid4().hex[:16]
+        clientudid = (old or {}).get("clientudid") or str(uuid.uuid4())
+        dtype = (old or {}).get("device_type") or _DEVICE_MODELS[
+            (_java_hash(cdid) & 0x7FFFFFFF) % len(_DEVICE_MODELS)]
         header = {
-            "display_name": "红果免费短剧", "update_version_code": 73932,
-            "manifest_version_code": 73932, "app_version_minor": "7.3.9.32",
+            "display_name": "红果免费短剧", "update_version_code": 74732,
+            "manifest_version_code": 74732, "app_version_minor": "7.4.7.32",
             "aid": 8662, "channel": "69310258a", "package": "com.phoenix.read",
-            "app_version": "7.3.9.32", "version_code": 73932,
+            "app_version": "7.4.7.32", "version_code": 74732,
             "sdk_version": "3.7.0-rc.34-fanqie-xiaoshuo", "sdk_target_version": 29,
             "git_hash": "3a88f4e", "os": "Android", "os_version": "12", "os_api": 32,
-            "device_model": "AOSP on Intel Platform", "device_brand": "SAMSUNG",
-            "device_manufacturer": "Intel", "cpu_abi": "arm64-v8a",
-            "release_build": "b5e187f", "density_dpi": 360, "display_density": "mdpi",
-            "resolution": "1440x2560", "language": "zh", "timezone": 8,
+            "device_model": dtype, "device_brand": "HUAWEI",
+            "device_manufacturer": "HUAWEI", "cpu_abi": "arm64-v8a",
+            "release_build": "b5e187f", "density_dpi": 280, "display_density": "mdpi",
+            "resolution": "1920x1080", "language": "zh", "timezone": 8,
             "access": "wifi", "not_request_sender": 0, "carrier": "CHINA MOBILE",
             "mcc_mnc": "46000", "rom": "eng.root.20231116.160340",
-            "rom_version": "W528JS release-keys", "cdid": str(uuid.uuid4()),
+            "rom_version": "W528JS release-keys", "cdid": cdid,
             "sig_hash": "56a962410c494bbaf0b58dba20cae56f",
-            "openudid": uuid.uuid4().hex[:16], "clientudid": str(uuid.uuid4()),
+            "openudid": openudid, "clientudid": clientudid,
             "ipv6_list": [], "region": "CN", "tz_name": "Asia/Shanghai",
             "tz_offset": 28800, "sim_region": "cn", "sim_serial_number": [],
             "oaid_may_support": False, "req_id": str(uuid.uuid4()),
             "device_platform": "android",
             "custom": {"account_region_src": "fallback", "host_bit": 64,
-                       "account_region": "cn", "dragon_device_type": "pad"},
+                       "account_region": "cn", "dragon_device_type": "phone"},
             "pre_installed_channel": "", "apk_first_install_time": now,
             "is_system_app": 0, "sdk_flavor": "china", "guest_mode": 0,
         }
+        if old and old.get("device_id"):
+            header["device_id"] = int(old["device_id"]) if str(old["device_id"]).isdigit() else old["device_id"]
+            header["install_id"] = int(old["install_id"]) if str(old.get("install_id") or "").isdigit() else old.get("install_id")
+            if old.get("klink_egdi"):
+                header["klink_egdi"] = old["klink_egdi"]
         payload = json.dumps(
             {"magic_tag": "ss_app_log", "header": header, "_gen_time": now},
             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1386,7 +1473,7 @@ def _register_device_pair():
             "&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1",
             data=body,
             headers={
-                "User-Agent": "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)",
+                "User-Agent": _identity_ua_for(dtype),
                 "Content-Type": "application/octet-stream;tt-data=a",
                 "log-encode-type": "gzip", "x-ss-dp": "8662",
                 "x-ss-req-ticket": str(now), "x-vc-bdturing-sdk-version": "4.0.3.cn",
@@ -1396,88 +1483,121 @@ def _register_device_pair():
             },
             timeout=20,
         )
-        if resp.status_code == 200:
-            data = resp.json()
-            did = str(data.get("device_id_str") or data.get("device_id") or "")
-            iid = str(data.get("install_id_str") or data.get("install_id") or "")
-            if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
-                return did, iid
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        did = str(data.get("device_id_str") or data.get("device_id") or "")
+        iid = str(data.get("install_id_str") or data.get("install_id") or "")
+        if not (did.isdigit() and iid.isdigit() and did != "0" and iid != "0"):
+            return None
+        cookies = {}
+        for raw in resp.headers.get("Set-Cookie", "").split(", "):
+            first = raw.split(";", 1)[0].strip()
+            if "=" in first:
+                k, v = first.split("=", 1)
+                if k and v:
+                    cookies[k] = v
+        # requests 会合并多条 Set-Cookie; 用 raw 头再补一遍
+        try:
+            for raw in resp.raw.headers.getlist("Set-Cookie"):
+                first = raw.split(";", 1)[0].strip()
+                if "=" in first:
+                    k, v = first.split("=", 1)
+                    if k and v:
+                        cookies[k] = v
+        except Exception:
+            pass
+        cookies.setdefault("install_id", iid)
+        ident = {
+            "device_id": did, "install_id": iid,
+            "device_token": data.get("device_token") or "",
+            "klink_egdi": data.get("klink_egdi") or "",
+            "cookies": cookies, "cdid": cdid, "openudid": openudid,
+            "clientudid": clientudid, "device_type": dtype,
+            "registered_at": int(time.time()),
+        }
+        _IDENTITY = ident
+        _save_identity(ident)
+        with _DEVICE_LOCK:
+            _DEVICE_STATE["pair"] = (did, iid)
+            _DEVICE_STATE["registered"] = True
+            _DEVICE_STATE["last_register"] = time.time()
+        return ident
     except Exception:
-        pass
-    return None
+        return None
 
 
-# 当前设备对: 先用上次注册保存的 (hongguo_device.json, 与脚本同目录),
-# 没有再用传入的 (默认固定 id), 空响应后注册新号轮换 (30 秒节流) 并保存。
-# 2026-12-22 实测: 固定 id 已被服务端拒 (空响应), 新注册的号可用;
-# 短时间内反复注册会被限 (注册直接失败/新号也空), 所以注册号要复用。
-_DEVICE_LOCK = threading.Lock()
-_DEVICE_STATE = {"pair": None, "registered": False, "last_rotate": 0.0}
+def _identity_ua_for(dtype):
+    return ("com.phoenix.read/74732 (Linux; U; Android 12; zh_CN; "
+            f"{dtype}; Build/W528JS; Cronet/TTNetVersion:8d40f833 2026-03-03 "
+            "QuicVersion:21ac1950 2025-11-18)")
 
 
-def _device_state_path():
-    return os.path.join(_app_dir(), "hongguo_device.json")
+def _register_device_pair():
+    ident = _register_identity(_IDENTITY)
+    return (ident["device_id"], ident["install_id"]) if ident else None
 
 
-def _load_saved_pair():
-    try:
-        with open(_device_state_path(), "r", encoding="utf-8") as f:
-            d = json.load(f)
-        did, iid = str(d.get("device_id") or ""), str(d.get("install_id") or "")
-        if did.isdigit() and iid.isdigit():
-            return did, iid
-    except Exception:
-        pass
-    return None
-
-
-def _save_pair(pair):
-    try:
-        with open(_device_state_path(), "w", encoding="utf-8") as f:
-            json.dump({"device_id": pair[0], "install_id": pair[1]}, f)
-    except Exception:
-        pass
+def _ensure_identity(device_id, install_id):
+    """启动时确立身份: 完整身份直接复用; 旧版只有一对数字或无文件时
+    注册一次补全 (带旧号续期)。返回 (device_id, install_id)。"""
+    global _IDENTITY
+    with _DEVICE_LOCK:
+        if _DEVICE_STATE["pair"] is not None:
+            return _DEVICE_STATE["pair"]
+    saved = _load_identity()
+    if _identity_complete(saved):
+        _IDENTITY = saved
+        with _DEVICE_LOCK:
+            _DEVICE_STATE["pair"] = (saved["device_id"], saved["install_id"])
+            _DEVICE_STATE["registered"] = True
+        log(f"复用已保存设备 device_id={saved['device_id']} "
+            f"(hongguo_device.json, 含注册 cookie)")
+        return _DEVICE_STATE["pair"]
+    ident = _register_identity(saved)
+    if ident:
+        log(f"已注册完整身份 device_id={ident['device_id']} "
+            f"机型={ident['device_type']} cookie={len(ident['cookies'])} 条 (已保存复用)")
+        return ident["device_id"], ident["install_id"]
+    log("设备注册失败, 暂用固定 device_id (取流可能空响应)")
+    pair = (str(device_id), str(install_id))
+    with _DEVICE_LOCK:
+        _DEVICE_STATE["pair"] = pair
+    return pair
 
 
 def _current_pair(device_id, install_id):
-    with _DEVICE_LOCK:
-        pair = _DEVICE_STATE["pair"]
-        if pair is None:
-            saved = _load_saved_pair()
-            if saved:
-                pair = saved
-                _DEVICE_STATE["registered"] = True
-                log(f"复用已保存设备 device_id={pair[0]} (hongguo_device.json)")
-            else:
-                pair = (str(device_id), str(install_id))
-            _DEVICE_STATE["pair"] = pair
-        return pair
+    return _ensure_identity(device_id, install_id)
 
 
 def _rotate_device():
-    """注册新设备号并切换; 30 秒内只轮换一次。返回新 pair 或 None。"""
+    """身份额度耗尽时全新注册 (等效手动删 hongguo_device.json)。
+    实测: 一个身份下完整部剧后取流额度烧完, 下一部剧旧身份必空,
+    全新注册 (新 cdid/profile) 立即恢复; 带旧身份续期会返回同一个
+    已烧的 device_id, 没用。每进程最多全新注册一次, 防连刷风控。"""
     with _DEVICE_LOCK:
-        if time.time() - _DEVICE_STATE["last_rotate"] < 30:
+        if _DEVICE_STATE["renewed_this_run"]:
             return _DEVICE_STATE["pair"]
-        _DEVICE_STATE["last_rotate"] = time.time()
-    log("当前设备取流空响应 (已被服务端拒), 注册新设备轮换...")
-    pair = _register_device_pair()
-    if pair is None:
-        log("设备注册失败, 继续用当前 device_id 重试")
+        _DEVICE_STATE["renewed_this_run"] = True
+    old_did = (_IDENTITY or {}).get("device_id")
+    log("当前身份取流空响应 (额度可能已耗尽), 全新注册设备...")
+    ident = _register_identity(None)
+    if ident is None:
+        log("全新注册失败 (可能注册被限), 继续用当前身份重试")
         return None
-    with _DEVICE_LOCK:
-        _DEVICE_STATE["pair"] = pair
-        _DEVICE_STATE["registered"] = True
-    _save_pair(pair)
-    log(f"已注册新设备 device_id={pair[0]} iid={pair[1]} (已保存复用)")
-    return pair
+    if ident["device_id"] == old_did:
+        log("注册返回同一 device_id (服务端按 IP 去重), "
+            "额度未恢复时只能等一段时间或换网络")
+    else:
+        log(f"已注册新身份 device_id={ident['device_id']} 机型={ident['device_type']} (已保存复用)")
+    return ident["device_id"], ident["install_id"]
 
 
 class _EmptyResponseError(RuntimeError):
     pass
 
 
-def _signed_post(base_list, payload, device_id, install_id, desc):
+def _signed_post(base_list, payload, device_id, install_id, desc, plain_body=False):
     """对多个机房依次发 v5 签名 POST, 返回首个非空 JSON; 全空抛
     _EmptyResponseError。"""
     last_err = RuntimeError(f"{desc} 未请求")
@@ -1485,7 +1605,7 @@ def _signed_post(base_list, payload, device_id, install_id, desc):
     for base in base_list:
         try:
             url, headers, body = _v5_build_request(
-                base, payload, device_id, install_id)
+                base, payload, device_id, install_id, plain_body=plain_body)
         except Exception as e:
             last_err = e
             continue
@@ -1514,13 +1634,34 @@ def fetch_detail_api(series_id, device_id=None, install_id=None):
     只给前 3 集的 v1_ token, 全集列表只能走这个接口 (沙箱实测 220 集)。"""
     pair = _current_pair(device_id or DEFAULT_DEVICE_ID,
                           install_id or DEFAULT_INSTALL_ID)
-    payload = {"series_id": str(series_id)}
+    # HGTV 1.4.3 h1.U 原样: 明文 JSON (不 gzip) + 完整 biz_param +
+    # dr_scene=preload, host 偏好 sinfonlineb。旧版只发 gzip 的
+    # {"series_id": ...} 单字段, 2026-12-24 起详情回空只剩 SSR 3 集。
+    payload = {
+        "biz_param": {
+            "detail_page_version": 0,
+            "disable_digg_stat": False,
+            "disable_video_relate_book": False,
+            "image_shrink_datas_str": "W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjEwODAsInNocmlua190eXBlIjozfSx7ImltYWdlX3R5cGUiOjQsImltYWdlX3dpZHRoIjo0Nywic2hyaW5rX3R5cGUiOjR9XQ==",
+            "need_all_video_definition": False,
+            "need_mp4_align": False,
+            "screen_width_px": "1080",
+            "source": 7,
+            "use_os_player": False,
+            "use_server_dns": False,
+        },
+        "dr_scene": "preload",
+        "series_id": str(series_id),
+    }
+    detail_hosts = tuple(
+        f"https://api5-normal-{h}.fqnovel.com/novel/player/multi_video_detail/preload/v1"
+        for h in ("sinfonlineb", "sinfonlinea", "sinfonlinec", "lf", "lq", "hl"))
     resp = None
     for attempt in range(2):
         try:
             resp = _signed_post(
-                (DETAIL_API_URL, DETAIL_API_URL_ALT), payload,
-                pair[0], pair[1], "详情API")
+                detail_hosts, payload,
+                pair[0], pair[1], "详情API", plain_body=True)
             break
         except _EmptyResponseError:
             if attempt == 0:
@@ -1628,6 +1769,7 @@ def prefetch_models(vids, device_id, install_id):
         return
     pair = _current_pair(device_id, install_id)
     got = 0
+    empty_streak = 0
     for i in range(0, len(todo), 15):
         batch = todo[i:i + 15]
         payload = {
@@ -1647,12 +1789,11 @@ def prefetch_models(vids, device_id, install_id):
                     if new_pair and new_pair != pair:
                         pair = new_pair
                         continue
-                log(f"批量取流空响应 (第 {i // 15 + 1} 批 {len(batch)} 集), "
-                    f"下载时逐集再试")
             except Exception as e:
                 log(f"批量取流失败 (第 {i // 15 + 1} 批): {e}, 下载时逐集再试")
                 break
         data = (resp or {}).get("data") or {}
+        batch_got = 0
         for vid in batch:
             try:
                 model = _extract_model(data, vid)
@@ -1660,9 +1801,19 @@ def prefetch_models(vids, device_id, install_id):
                 continue
             with _MODEL_CACHE_LOCK:
                 _MODEL_CACHE[vid] = model
-            got += 1
+            batch_got += 1
+        got += batch_got
+        if batch_got == 0:
+            empty_streak += 1
+            log(f"批量取流空响应 (第 {i // 15 + 1} 批 {len(batch)} 集)")
+            if empty_streak >= 2:
+                log("连续 2 批取流空响应, 停止预取 (身份额度可能已耗尽, "
+                    "继续刷只会加重风控); 下载时逐集再试")
+                break
+        else:
+            empty_streak = 0
         if i + 15 < len(todo):
-            time.sleep(1.0)
+            time.sleep(0.5)
     log(f"批量取流预取: {got}/{len(todo)} 集模型已缓存")
 
 
@@ -1969,7 +2120,7 @@ def download_episode(vid, want_quality, device_id, install_id):
 
 
 def download_episode_to_file(vid, want_quality, device_id, install_id, out_path,
-                             retries=10):
+                             retries=10, segments=4):
     """单集全流程 (文件版) -> (quality, 文件字节数, video_meta, 解密方式)
     解密方式: 'ffmpeg' (优先) / 'python' (回退) / 'none' (源本身未加密)。
     加密中间文件落在目标同目录的 .enc.mp4, 成功后删除; 失败保留以便排查。
@@ -1983,7 +2134,8 @@ def download_episode_to_file(vid, want_quality, device_id, install_id, out_path,
     for attempt in range(retries + 1):
         try:
             return _download_episode_to_file_once(
-                vid, want_quality, device_id, install_id, out_path)
+                vid, want_quality, device_id, install_id, out_path,
+                segments=segments)
         except Exception as e:  # noqa: BLE001
             last_err = e
             # 删掉本次失败留下的不完整成品, 免得被当成下好的集数 (enc 中间
@@ -2007,14 +2159,14 @@ def download_episode_to_file(vid, want_quality, device_id, install_id, out_path,
                        f"共{retries + 1}次尝试): {last_err}")
 
 
-def _download_episode_to_file_once(vid, want_quality, device_id, install_id, out_path):
+def _download_episode_to_file_once(vid, want_quality, device_id, install_id, out_path, segments=4):
     """单集全流程单次尝试 (不重试, 供 download_episode_to_file 循环调用)。"""
     prep = _prepare_episode(vid, want_quality, device_id, install_id)
     enc_path = out_path + ".enc.mp4"
     last_err = None
     for u in prep["urls"]:
         try:
-            _stream_download(u, enc_path)
+            _stream_download(u, enc_path, segments=segments)
             if not prep["key"]:
                 os.replace(enc_path, out_path)
                 return prep["q"], os.path.getsize(out_path), prep["meta"], "none"
@@ -2203,8 +2355,134 @@ def _probe_duration(path):
             pass
     return _mp4_duration(path)
 
+def _find_ffprobe():
+    ff = find_ffmpeg()
+    candidates = []
+    if ff:
+        d = os.path.dirname(ff)
+        candidates.append(os.path.join(d, "ffprobe.exe"))
+        candidates.append(os.path.join(d, "ffprobe"))
+    ffprobe = next((c for c in candidates if c and os.path.isfile(c)), None)
+    return ffprobe or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
 
-def merge_videos(paths, out_path):
+
+def _probe_stream_spec(path):
+    """ffprobe 读一集的流规格: 视频 codec/宽高/帧率/pix_fmt + 音频
+    codec/采样率/声道。读不到返回 None。"""
+    ffprobe = _find_ffprobe()
+    if not ffprobe:
+        return None
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json", path],
+            capture_output=True, timeout=60)
+        if r.returncode != 0:
+            return None
+        streams = json.loads((r.stdout or b"").decode("utf-8", "ignore")).get("streams") or []
+    except Exception:  # noqa: BLE001
+        return None
+    spec = {"vcodec": None, "width": 0, "height": 0, "fps": 0.0, "pix_fmt": "",
+            "acodec": None, "sample_rate": 0, "channels": 0}
+    for s in streams:
+        if s.get("codec_type") == "video" and spec["vcodec"] is None:
+            spec["vcodec"] = s.get("codec_name")
+            spec["width"] = int(s.get("width") or 0)
+            spec["height"] = int(s.get("height") or 0)
+            spec["pix_fmt"] = s.get("pix_fmt") or ""
+            rate = s.get("avg_frame_rate") or s.get("r_frame_rate") or "0/1"
+            try:
+                num, den = rate.split("/")
+                spec["fps"] = round(float(num) / float(den), 3) if float(den) else 0.0
+            except Exception:  # noqa: BLE001
+                spec["fps"] = 0.0
+        elif s.get("codec_type") == "audio" and spec["acodec"] is None:
+            spec["acodec"] = s.get("codec_name")
+            spec["sample_rate"] = int(s.get("sample_rate") or 0)
+            spec["channels"] = int(s.get("channels") or 0)
+    return spec if spec["width"] and spec["height"] else None
+
+
+def _spec_key(spec):
+    # fps 取整比较: 29.97/30 这类微差流合并无碍, 别误判成不一致去转码
+    return (spec["vcodec"], spec["width"], spec["height"], round(spec["fps"]),
+            spec["pix_fmt"], spec["acodec"], spec["sample_rate"], spec["channels"])
+
+
+def _spec_desc(spec):
+    fps = f" {spec['fps']:g}fps" if spec["fps"] else ""
+    audio = (f" {spec['acodec']} {spec['sample_rate']}Hz {spec['channels']}ch"
+             if spec["acodec"] else " 无音频")
+    return f"{spec['vcodec']} {spec['width']}x{spec['height']}{fps} {spec['pix_fmt']}{audio}"
+
+
+def _normalize_outliers(paths, ff):
+    """找出规格与多数集不一致的个别集, 转码成多数规格的临时文件。
+    返回 (合并用路径列表, 临时文件列表); 全部一致时原样返回。
+    流拷贝 concat 要求各集编码/分辨率/帧率一致, 个别集分辨率不同
+    (源站个别集只有低档或宽高不同) 直接拼会花屏/音画错位, 故只
+    转码个别集, 多数集仍流拷贝, 速度和画质都不受影响。"""
+    specs = [_probe_stream_spec(p) for p in paths]
+    if any(s is None for s in specs):
+        log("合并规格检查: 有集数读不到流信息 (缺 ffprobe?), 跳过转码统一, 直接流合并")
+        return paths, []
+    from collections import Counter
+    target_key, target_count = Counter(_spec_key(s) for s in specs).most_common(1)[0]
+    target = next(s for s in specs if _spec_key(s) == target_key)
+    outliers = [(p, s) for p, s in zip(paths, specs) if _spec_key(s) != target_key]
+    if not outliers:
+        log(f"合并规格检查: {len(paths)} 集规格一致 ({_spec_desc(target)}), 直接流合并")
+        return paths, []
+    log(f"合并规格检查: 多数规格 {_spec_desc(target)} ({target_count}/{len(paths)} 集), "
+        f"{len(outliers)} 集不一致, 转码统一后再合并:")
+    vcodec = "libx265" if target["vcodec"] in ("hevc", "h265") else "libx264"
+    pix_fmt = target["pix_fmt"] if target["pix_fmt"] in (
+        "yuv420p", "yuv420p10le", "yuv422p", "yuv444p") else "yuv420p"
+    vf = f"scale={target['width']}:{target['height']}:flags=lanczos,setsar=1"
+    if target["fps"]:
+        vf += f",fps={target['fps']:g}"
+    out_paths, temps = [], []
+    for p, s in zip(paths, specs):
+        if _spec_key(s) == target_key:
+            out_paths.append(p)
+            continue
+        tmp = p + ".norm.mp4"
+        log(f"  转码 {os.path.basename(p)}: {_spec_desc(s)} -> {_spec_desc(target)}")
+        cmd = [ff, "-y", "-v", "error", "-i", p,
+               "-vf", vf, "-c:v", vcodec, "-preset", "medium", "-crf", "18",
+               "-pix_fmt", pix_fmt]
+        if vcodec == "libx265":
+            cmd += ["-tag:v", "hvc1"]
+        if target["acodec"]:
+            if s["acodec"]:
+                cmd += ["-c:a", "aac", "-ar", str(target["sample_rate"] or 48000),
+                        "-ac", str(target["channels"] or 2), "-b:a", "192k"]
+            else:
+                cmd += ["-f", "lavfi", "-i",
+                        f"anullsrc=channel_layout={'stereo' if (target['channels'] or 2) == 2 else 'mono'}"
+                        f":sample_rate={target['sample_rate'] or 48000}",
+                        "-map", "0:v", "-map", "1:a", "-shortest",
+                        "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-an"]
+        cmd.append(tmp)
+        r = subprocess.run(cmd, capture_output=True, timeout=3600)
+        if r.returncode != 0 or not (os.path.isfile(tmp) and os.path.getsize(tmp) > 1024):
+            tail = (r.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
+            log(f"  转码失败 {os.path.basename(p)}: {tail[-1] if tail else r.returncode}, "
+                f"该集按原文件参与合并 (可能花屏)")
+            out_paths.append(p)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            continue
+        temps.append(tmp)
+        out_paths.append(tmp)
+    return out_paths, temps
+
+
+
+def merge_videos(paths, out_path, normalize=False):
     """按给定顺序用 ffmpeg concat 分离器 + 流拷贝合并 mp4 (不重编码)。
     各集须同编码/同分辨率 (本下载器同剧同档下载天然满足)。
     成功返回 True; 无 ffmpeg 或合并失败返回 False (单集文件不受影响)。
@@ -2214,6 +2492,10 @@ def merge_videos(paths, out_path):
     if not ff:
         log("合并跳过: 未找到 ffmpeg (合并必须用 ffmpeg, 请把它放到 py 同目录或 PATH)")
         return False
+    temps = []
+    orig_paths = paths
+    if normalize:
+        paths, temps = _normalize_outliers(paths, ff)
     list_path = out_path + ".concat.txt"
     try:
         with open(list_path, "w", encoding="utf-8") as f:
@@ -2236,6 +2518,11 @@ def merge_videos(paths, out_path):
             os.remove(list_path)
         except OSError:
             pass
+        for tmp in temps:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     if not (os.path.isfile(out_path) and os.path.getsize(out_path) > 1024):
         log("合并失败: 产物为空")
         return False
@@ -2244,7 +2531,7 @@ def merge_videos(paths, out_path):
     # (源文件带 edit list / 非零起始时间戳时常见), 求和会系统性偏小,
     # 而 ffmpeg 合出来的文件按真实包时间戳计, 两边能差出 20% 以上,
     # 于是好好的合并也被判失败删掉。改成 ffprobe 两边同尺子量。
-    durs = [_probe_duration(p) for p in paths]
+    durs = [_probe_duration(p) for p in orig_paths]
     merged_dur = _probe_duration(out_path)
     if merged_dur and all(d is not None for d in durs):
         total = sum(durs)
@@ -2252,7 +2539,7 @@ def merge_videos(paths, out_path):
             log(f"合并警告: 时长校验不通过 (合并 {merged_dur:.1f}s vs 各集之和 "
                 f"{total:.1f}s, 差 {merged_dur - total:+.1f}s), 产物已保留未删除, "
                 f"请抽查播放确认 (拖到中间/结尾看画面是否正常、有无重复段落)")
-            for pth, d in zip(paths, durs):
+            for pth, d in zip(orig_paths, durs):
                 mv = _mp4_duration(pth)
                 flag = ""
                 if mv and abs(d - mv) > 2:
@@ -2268,7 +2555,7 @@ def merge_videos(paths, out_path):
 
 
 def _download_episodes(eps, vids, outdir, want_q, device_id, install_id, overwrite,
-                       merge=False, title="", max_workers=5, retries=10):
+                       merge=False, title="", max_workers=5, retries=10, merge_normalize=False):
     """整剧批量下载 (CLI 与交互模式共用), 返回退出码。
     多集并行: 各集写各自的文件 (中间文件为目标同名的 .enc.mp4, 互不干扰),
     日志与结果汇总只在主线程做, 不存在跨线程写同一文件的竞争; max_workers
@@ -2295,8 +2582,12 @@ def _download_episodes(eps, vids, outdir, want_q, device_id, install_id, overwri
         vid = vids[n - 1]
         path = os.path.join(outdir, f"第{n:02d}集.mp4")
         log(f"[{n}/{total}] vid={vid} 请求 {want_q}p 下载中...")
+        # 总连接数控制在 ~10: 线程多时每集少分段。实测 5 线程x4分段=20连接
+        # 聚合 2.2MB/s, 5x1=5连接反而 4.8MB/s (CDN 按 IP 连接数限速)。
+        segments = max(1, 10 // max(1, max_workers))
         q, size, _meta, method = download_episode_to_file(
-            vid, want_q, device_id, install_id, path, retries=retries)
+            vid, want_q, device_id, install_id, path, retries=retries,
+            segments=segments)
         return n, vid, path, q, size, method
 
     jobs = []
@@ -2350,7 +2641,7 @@ def _download_episodes(eps, vids, outdir, want_q, device_id, install_id, overwri
                 log(f"提示: {len(failed_eps)} 集下载失败, 合并将只包含成功的 "
                     f"{len(ready)} 集 (顺序不变)")
             log(f"开始合并 {len(ready)} 集 -> {out_path}")
-            merge_videos(ready, out_path)
+            merge_videos(ready, out_path, normalize=merge_normalize)
     return 0 if not fail else 1
 
 
@@ -2411,7 +2702,7 @@ def _choose_quality(model, sample_desc):
 
 def run_interactive(first_id=None, is_vid=False, outdir_base="downloads",
                     overwrite=False, device_id="", install_id="", merge_preset=None,
-                    threads=None, retries=10):
+                    threads=None, retries=10, merge_normalize_preset=None):
     device_id = device_id or DEFAULT_DEVICE_ID
     install_id = install_id or DEFAULT_INSTALL_ID
     log(f"=== 红果短剧下载器 v{__VERSION__} (交互模式) ===")
@@ -2478,28 +2769,32 @@ def run_interactive(first_id=None, is_vid=False, outdir_base="downloads",
     want_q = _probe_quality(vids, eps, device_id, install_id)
     max_workers = _ask_threads(threads)
     merge = False
+    merge_normalize = bool(merge_normalize_preset)
     if len(eps) >= 2:
         if merge_preset is not None:
             merge = bool(merge_preset)
         else:
-            ans = _ask("下载完成后, 是否按集数顺序将这些集合并成一个整体视频? (y/N): ", "N")
-            merge = ans.lower().startswith("y")
+            log("下载完成后合并选项:")
+            log("  1. 不合并 (只保留单集)")
+            log("  2. 流合并 (快, 不重编码; 个别集分辨率不同会花屏)")
+            log("  3. 转码统一后合并 (个别分辨率/编码不一致的集先转成多数规格再拼, 防花屏)")
+            ans = _ask("请选择 [1-3] (直接回车=1): ", "1")
+            merge = ans in ("2", "3")
+            merge_normalize = ans == "3"
     outdir = os.path.join(outdir_base, title)
     return _download_episodes(eps, vids, outdir, want_q, device_id, install_id,
                               overwrite, merge=merge, title=title,
-                              max_workers=max_workers, retries=retries)
+                              max_workers=max_workers, retries=retries,
+                              merge_normalize=merge_normalize)
 
 
 def run_probe(series_id, device_id, install_id):
     """链路探针: 注册/详情/取流各一行, 供现场确认哪一层断了。"""
     log(f"=== 红果短剧下载器 v{__VERSION__} 探针 series_id={series_id} ===")
-    pair = _register_device_pair()
-    log(f"[1/3] 设备注册: {'OK device_id=' + pair[0] if pair else 'FAIL'}")
-    if pair:
-        with _DEVICE_LOCK:
-            _DEVICE_STATE["pair"] = pair
-            _DEVICE_STATE["registered"] = True
-        _save_pair(pair)
+    pair = _ensure_identity(device_id, install_id)
+    ident = _IDENTITY or {}
+    log(f"[1/3] 设备身份: {'OK device_id=' + pair[0] if ident else 'FAIL 无完整身份'}"
+        f" 机型={ident.get('device_type')} cookie={len(ident.get('cookies') or {})} 条")
     detail = None
     try:
         detail = fetch_detail(series_id)
@@ -2551,6 +2846,9 @@ def main(argv=None):
     ap.add_argument("--device-id", default="", help="固定 device_id (默认用内置固定值 41154853790009)")
     ap.add_argument("--install-id", default="", help="固定 install_id/iid (默认用内置固定值 41154853794105)")
     ap.add_argument("--overwrite", action="store_true", help="已存在文件也重新下载")
+    ap.add_argument("--merge-normalize", action="store_true",
+                    help="合并前把个别分辨率/编码不一致的集转码成多数规格再流合并 "
+                         "(防花屏; 含 --merge, 需要 ffmpeg+ffprobe)")
     ap.add_argument("--merge", action="store_true",
                     help="全部集数下载完毕后, 按集数顺序用 ffmpeg 将它们合并成一个 "
                          "整体视频 (流拷贝不重编码, 需要 ffmpeg; 单集文件保留)")
@@ -2572,14 +2870,15 @@ def main(argv=None):
     # (只给 id 时也进交互: 依次问集数/分辨率/线程数, id 已预填不用重输。
     #  给了 -e/-q/-t/-r/--merge/--overwrite/--list/--vid 任一选项才走批量,
     #  这样脚本/定时任务的批量用法不受影响。)
-    batch_opt = (args.vid or args.list or args.merge or args.overwrite
+    batch_opt = (args.vid or args.list or args.merge or args.merge_normalize or args.overwrite
                  or args.episodes != "all" or args.quality != "1080"
                  or args.threads is not None or args.retries != 10)
     if args.interactive or not batch_opt:
         return run_interactive(first_id=args.vid or args.id, is_vid=bool(args.vid),
                                outdir_base=args.outdir, overwrite=args.overwrite,
                                device_id=device_id, install_id=install_id,
-                               merge_preset=True if args.merge else None,
+                               merge_preset=True if (args.merge or args.merge_normalize) else None,
+                               merge_normalize_preset=args.merge_normalize,
                                threads=args.threads, retries=args.retries)
 
     raw_id = extract_id(args.vid or args.id)
@@ -2628,7 +2927,8 @@ def main(argv=None):
     outdir = os.path.join(args.outdir, title)
     return _download_episodes(eps, vids, outdir, want_q,
                               device_id, install_id, args.overwrite,
-                              merge=args.merge, title=title,
+                              merge=args.merge or args.merge_normalize, title=title,
+                              merge_normalize=args.merge_normalize,
                               max_workers=args.threads, retries=args.retries)
 
 
